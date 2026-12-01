@@ -86,8 +86,8 @@ y la carpeta `assets/`.
 1. Reemplazar los archivos dentro de `backend/app/` con la versión nueva.
 2. Si también cambió `backend/requirements.txt` (dependencias nuevas),
    ejecutar `update.bat` en la carpeta del cliente.
-3. Ejecutar `start.bat` nuevamente. Las migraciones de columnas se aplican
-   solas al arrancar (sin riesgo para los datos).
+3. Ejecutar `start.bat` nuevamente. Las migraciones SQLite se aplican
+   automáticamente al arrancar.
 
 ### Caso 2 — Solo cambia el frontend (`frontend/src/`)
 
@@ -122,8 +122,9 @@ y la carpeta `assets/`.
 
 - Rutas relativas: el backend resuelve `base_de_datos/alquileres.sqlite` y
   `frontend/dist/` respecto de la raíz del proyecto. No usar rutas absolutas.
-- Migraciones: si el backend agrega columnas o tablas, se aplican
-  automáticamente al arrancar; no hace falta tocar la base a mano.
+- Las migraciones de tablas, columnas e índices se aplican al arrancar.
+  Para verificar una migración antes de distribuir una versión, usar una
+  copia aislada del esquema portable.
 - Caché del navegador: si tras actualizar el frontend el cliente no ve los
   cambios, pedir modo incógnito o vaciar caché (o reiniciar la app).
 - Antivirus/SmartScreen: la primera ejecución del Python embebido puede

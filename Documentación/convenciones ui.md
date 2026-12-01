@@ -87,6 +87,11 @@ modales del sistema:
   de descarga en lugar del selector de archivo y el pie deja solo el botón
   "Cerrar". El estilo de campo deshabilitado lo aporta `clasesCampo`
   (`disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed`).
+- **Corrección de un aumento pendiente.** El editor de contratos muestra el
+  período pendiente y permite revisarlo con la configuración guardada. Si el
+  backend necesita la referencia previa, el formulario conserva los cambios
+  e incorpora el campo para completarla. Si se retira un importe aplicado
+  manualmente, el modal de confirmación identifica el período y el importe.
 
 ---
 
@@ -124,6 +129,8 @@ Casos particulares:
   gris azulado), no pill verde.
 - **Servicios** en las filas del Dashboard: texto `OK` en verde con check, o
   `Pendiente` en naranja con ícono de alerta.
+- **Espera recálculo ICL** aparece en el estado de pago del Dashboard cuando
+  el cobro depende de una corrección que todavía espera el índice.
 - **Tipo de aumento** (Aumentos): ICL violeta, MANUAL azul, SIN AUMENTO gris.
 - **Tarjetas de Aumentos:** fondo rojo y borde rojo cuando el aumento queda
   fuera del contrato ("Sin más aumentos"); caja celeste para "ICL calculado"

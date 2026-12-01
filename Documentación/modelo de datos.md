@@ -80,7 +80,14 @@ PK: `id_contratos` (autonumérico). FKs: `id_departamentos` → departamentos,
 | `periodicidad_aumento_meses` | INTEGER | meses entre aumentos (default 3); `0` = sin aumentos |
 | `ultimo_aumento_anio` | INTEGER NULL | año del último aumento aplicado por el sistema (legacy, convive con `fecha_ultimo_aumento`) |
 | `ultimo_aumento_mes` | INTEGER NULL | mes del último aumento aplicado por el sistema (legacy) |
-| `fecha_ultimo_aumento` | DATE NULL | base para el próximo aumento; la indica el usuario en "contrato ya en curso" y la actualiza el sistema a `1° del mes de vigencia` tras cada aumento |
+| `fecha_ultimo_aumento` | DATE NULL | referencia exacta ingresada por el usuario o primer día del período efectivo del último evento generado |
+| `periodo_base_recuperado` | DATE NULL | mes acreditado cuando se desconoce el día exacto de la referencia previa |
+| `periodo_ultimo_aumento_debido` | DATE NULL | período contractual del evento más reciente |
+| `periodo_calendario_procesado` | DATE NULL | mes hasta el cual avanzó la secuencia al procesar el evento |
+| `periodo_recalculo_debido` / `periodo_recalculo_efectivo` | DATE NULL | período contractual de una corrección ICL pendiente y, en un reemplazo, mes efectivo del cobro a actualizar |
+| `origen_alquiler_id` / `origen_expensa_id` | INTEGER NULL | evento que determinó cada base. Cero indica una base sin vínculo activo guardado y NULL indica origen desconocido de datos previos |
+
+Los períodos mensuales se codifican con el primer día de su mes.
 
 ### Servicios, adjuntos y otros
 
@@ -114,31 +121,40 @@ PK: `id_registros_mensuales` (autonumérico). FK: `id_contratos` → contratos.
 | `agua` / `luz` | INTEGER NULL | valores de servicios cargados |
 | `impuesto` | INTEGER NULL | copia del `impuesto_fijo` del contrato al crear el registro |
 | `pagado` | BOOLEAN | False por defecto; True al cobrar (sin reversa) |
-| `total` | INTEGER | suma derivada: (override ?? calculado) alquiler + expensa + agua + luz + impuesto |
+| `cobra_expensa` / `cobra_agua` / `cobra_luz` | BOOLEAN NULL | conceptos habilitados en el registro. NULL conserva una configuración histórica desconocida |
+| `origen_alquiler_id` / `origen_expensa_id` | INTEGER NULL | procedencia de los importes calculados, con la misma convención que en contratos |
+| `total` | INTEGER | suma de los importes efectivos y habilitados. El total persistido de un registro pagado forma parte del historial |
 | `porcentaje_aumento_usado` | FLOAT NULL | legacy: porcentaje del aumento del período (se sigue escribiendo; el historial es la fuente de verdad) |
 
-**Unicidad lógica:** un registro por `(id_contratos, anio, mes)`. La
-prevención de duplicados es check-then-create en el servicio (no hay
-constraint UNIQUE en SQLite para esta tabla).
+El índice único `uq_registro_contrato_periodo` protege un registro por
+`(id_contratos, anio, mes)`. Las bases con duplicados heredados los
+conservan y el servicio rechaza las operaciones que dependan de ellos.
+La migración deja las banderas desconocidas en NULL y conserva los importes
+guardados. La presencia de un importe, incluso cero, permite identificar
+un concepto histórico sin rellenar la bandera.
 
 ---
 
 ## historial_aumentos
 
-Fuente de verdad del historial de aumentos. PK:
+Fuente de verdad del historial de aumentos. El período `anio/mes`
+identifica la aplicación efectiva. PK:
 `id_historial_aumentos` (autonumérico). FK: `id_contratos` → contratos.
 
 **Constraints reales** (definidas en `__table_args__`):
 
-- `uq_historial_contrato_periodo` — UNIQUE `(id_contratos, anio, mes)`:
-  un solo aumento por contrato y período.
+- `uq_historial_contrato_periodo_vigente` es único para
+  `(id_contratos, anio, mes)` cuando el estado es `PENDIENTE` o
+  `CONSOLIDADO`. Pueden coexistir versiones anuladas del mismo período.
 - `ck_historial_mes_rango` — CHECK `(mes >= 1 AND mes <= 12)`.
 
 | Campo | Tipo | Significado |
 | --- | --- | --- |
 | `id_contratos` | INTEGER FK | contrato del aumento |
 | `anio` / `mes` | INTEGER | período de vigencia del aumento |
-| `estado` | VARCHAR(20) | `PENDIENTE` (generado, sin cobrar) / `CONSOLIDADO` (cobrado, inmutable). Default PENDIENTE |
+| `estado` | VARCHAR(20) | `PENDIENTE`, `CONSOLIDADO` o `ANULADO`. Default PENDIENTE |
+| `periodo_debido` | DATE NULL | mes que indica el calendario contractual. Puede diferir de `anio/mes` |
+| `referencia_previa` | JSON NULL | instantánea de los marcadores de calendario y del origen de las bases antes de aplicar el evento |
 | `tipo_aumento` | VARCHAR(20) | `MANUAL` / `ICL` / `SIN_AUMENTO` |
 | `alquiler_anterior` | INTEGER | alquiler vigente antes del aumento |
 | `alquiler_propuesto` | INTEGER | monto calculado por el sistema (congelado; se re-calcula solo si estando PENDIENTE y en el mes en curso se corrige el monto del contrato) |
@@ -149,22 +165,22 @@ Fuente de verdad del historial de aumentos. PK:
 | `expensa_propuesta` | INTEGER NULL | propuesta de expensa |
 | `expensa_aplicada` | INTEGER NULL | expensa final a cobrar (editable si PENDIENTE) |
 | `porcentaje_expensa_propuesto` / `porcentaje_expensa_aplicado` | FLOAT NULL | % de propuesta/aplicado de expensa |
+| `ajuste_manual_alquiler` / `ajuste_manual_expensa` | BOOLEAN NULL | identifica importes aplicados manualmente. NULL corresponde a eventos previos a la distinción |
 | `coeficiente_icl` | FLOAT NULL | coeficiente ICL del período (NULL si MANUAL) |
 | `icl_inicial` / `icl_final` | FLOAT NULL | valores del índice al inicio/fin del período (NULL si MANUAL) |
 | `fecha_icl_inicial` / `fecha_icl_final` | DATE NULL | fechas del período consultado al BCRA |
 | `fecha_creacion` | DATETIME | alta del registro |
 | `fecha_actualizacion` | DATETIME | última modificación |
 | `fecha_consolidacion` | DATETIME NULL | se fija al pasar a CONSOLIDADO (al cobrar el mes) |
+| `fecha_anulacion` / `motivo_anulacion` | DATETIME / TEXT NULL | auditoría del evento retirado por una corrección |
 
 Reglas operativas clave:
 
 - `*_aplicado` puede diferir de `*_propuesto` (modificación de un PENDIENTE);
   al consolidarse queda inmutable.
-- Mientras el aumento esté **PENDIENTE y su período sea el mes en curso**,
-  corregir el alquiler o la expensa del contrato re-basa el evento:
-  `*_anterior` toma el monto corregido y `*_propuesto` / `*_aplicado` se
-  recalculan con el porcentaje congelado. Los aumentos de meses anteriores y
-  los CONSOLIDADO no se tocan.
+- Si una corrección contractual retira o reemplaza una propuesta, su fila
+  pasa a **ANULADO** y conserva sus importes. Los cálculos y el cobro usan
+  únicamente el historial vigente.
 
 ---
 
@@ -186,12 +202,10 @@ Contrato      1 ──────── N  HistorialAumentos
 
 ## Inicialización y migraciones
 
-- Al arrancar el backend: `SQLModel.metadata.create_all(engine)` crea tablas
-  en bases nuevas.
-- `_migrar_columnas_contratos()` agrega por `ALTER TABLE` (con `PRAGMA
-  table_info` previo) las columnas que falten: `alquiler_base_inicial`,
-  `expensa_base_inicial`, `impuesto_fijo` (contratos) e `impuesto`
-  (registros_mensuales). Es una migración aditiva segura.
+- El backend crea o migra el esquema al arrancar. Agrega las columnas
+  faltantes y reemplaza la restricción global anterior del historial por
+  el índice parcial vigente. Los datos copiados conservan sus IDs. La
+  arquitectura técnica describe la transacción de migración.
 - La carpeta y el archivo de DB se crean automáticamente
   (`base_de_datos/alquileres.sqlite`).
 
@@ -202,9 +216,8 @@ Contrato      1 ──────── N  HistorialAumentos
 > **IMPORTANTE:** la aplicación NO usa MySQL. El motor real de ejecución es
 > **SQLite**, accedido por SQLModel (engine `sqlite:///…/alquileres.sqlite`).
 > El siguiente DDL se conserva únicamente como diseño/referencia conceptual
-> (fue el diseño original previo a la implementación). Corresponde
-> fielmente a los campos del modelo actual, salvo las anotaciones entre
-> llaves.
+> (fue el diseño original previo a la implementación). El esquema SQLite
+> vigente y sus restricciones se describen en las secciones anteriores.
 
 ```sql
 -- =============================================================

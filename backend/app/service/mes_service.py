@@ -1,8 +1,12 @@
 from datetime import date, datetime
 from calendar import monthrange
+from math import isfinite
 from typing import Optional, Dict, Any, List, Tuple
+from fastapi import HTTPException
 from sqlmodel import Session
-from app.model.models import Contrato, RegistroMensual
+from app.db import iniciar_escritura
+from app.model.models import Contrato, HistorialAumento, HistorialAumentoUpdate, RegistroMensual, RegistroMensualRead
+from app.crud import historial_aumentos as crud_historial
 from app.crud import registros as crud_registros
 
 import httpx
@@ -52,7 +56,11 @@ def _valor_icl_para_fecha(detalle: List[Dict], target_date: date) -> Optional[fl
     target_str = target_date.strftime("%Y-%m-%d")
     for item in detalle:
         if (item.get("fecha") or "")[:10] == target_str:
-            return float(item["valor"])
+            try:
+                valor = float(item["valor"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            return valor if isfinite(valor) else None
     return None
 
 
@@ -150,7 +158,7 @@ def _calcular_icl_aumento(
 
     icl_final = _valor_icl_para_fecha(detalle, fecha_hasta)
 
-    if icl_inicial is None or icl_final is None or icl_inicial == 0:
+    if icl_inicial is None or icl_final is None or not isfinite(icl_inicial) or icl_inicial == 0:
         return {
             "icl_pendiente": True,
             "icl_error": "No se encontraron valores ICL para las fechas requeridas",
@@ -158,12 +166,12 @@ def _calcular_icl_aumento(
             "dias_faltantes": None,
         }
 
-    coeficiente = icl_final / icl_inicial
+    coeficiente = round(icl_final / icl_inicial, 6)
     porcentaje = round((coeficiente - 1) * 100, 2)
     alquiler_nuevo = round(contrato.alquiler_base_actual * coeficiente)
     expensa_nueva = (
         round(contrato.expensa_base_actual * coeficiente)
-        if contrato.cobra_expensa and contrato.expensa_base_actual
+        if contrato.cobra_expensa and contrato.expensa_base_actual is not None
         else None
     )
 
@@ -176,7 +184,7 @@ def _calcular_icl_aumento(
         "icl_final": icl_final,
         "fecha_icl_inicial": fecha_desde.isoformat(),
         "fecha_icl_final": fecha_hasta.isoformat(),
-        "icl_coeficiente": round(coeficiente, 6),
+        "icl_coeficiente": coeficiente,
         "porcentaje": porcentaje,
         "alquiler_nuevo": alquiler_nuevo,
         "expensa_nueva": expensa_nueva,
@@ -184,652 +192,454 @@ def _calcular_icl_aumento(
     }
 
 
-def calcular_alquiler(contrato: Contrato, anio: int, mes: int) -> int:
-    """Calcula el alquiler base del contrato aplicando aumentos si corresponde."""
-    return contrato.alquiler_base_actual
+
+def mes_de(fecha: date) -> date:
+    return fecha.replace(day=1)
 
 
-def calcular_expensa(contrato: Contrato) -> Optional[int]:
-    if contrato.cobra_expensa:
-        return contrato.expensa_base_actual
+def sumar_meses(periodo: date, cantidad: int) -> date:
+    anio, mes = divmod(periodo.year * 12 + periodo.month - 1 + cantidad, 12)
+    return date(anio, mes + 1, 1)
+
+
+def meses_entre(inicio: date, fin: date) -> int:
+    return (fin.year - inicio.year) * 12 + fin.month - inicio.month
+
+
+def mes_actual() -> date:
+    return date(*get_mes_actual(), 1)
+
+
+def periodo_de(fila) -> date:
+    return date(fila.anio, fila.mes, 1)
+
+
+def referencia_sistema(contrato: Contrato) -> Optional[date]:
+    if contrato.ultimo_aumento_anio is not None and contrato.ultimo_aumento_mes is not None:
+        return date(contrato.ultimo_aumento_anio, contrato.ultimo_aumento_mes, 1)
     return None
 
 
-def calcular_total(
-    alquiler: int,
-    expensa: Optional[int],
-    agua: Optional[int],
-    luz: Optional[int],
-    impuesto: Optional[int] = None
-) -> int:
-    total = alquiler
-    if expensa is not None:
-        total += expensa
-    if agua is not None:
-        total += agua
-    if luz is not None:
-        total += luz
-    if impuesto is not None:
-        total += impuesto
-    return total
-
-
-def total_efectivo_registro(registro: RegistroMensual) -> int:
-    """
-    Total de un registro mensual sobre sus valores efectivos
-    (override ?? calculado) más servicios e impuesto. No persiste nada.
-    """
-    alquiler = (
-        registro.alquiler_override
-        if registro.alquiler_override is not None
-        else registro.alquiler_calculado
+def periodo_base(contrato: Contrato) -> date:
+    return mes_de(
+        contrato.periodo_ultimo_aumento_debido or contrato.fecha_ultimo_aumento
+        or contrato.periodo_base_recuperado or referencia_sistema(contrato) or contrato.fecha_inicio
     )
-    expensa = (
-        registro.expensa_override
-        if registro.expensa_override is not None
-        else registro.expensa_calculada
-    )
-    return calcular_total(
-        alquiler, expensa, registro.agua, registro.luz, registro.impuesto)
 
 
-def get_or_create_registro(session: Session, contrato: Contrato, anio: int, mes: int) -> RegistroMensual:
-    registro = crud_registros.get_registro(
-        session, contrato.id_contratos, anio, mes)
-    if not registro:
-        alquiler = calcular_alquiler(contrato, anio, mes)
-        expensa = calcular_expensa(contrato)
-        impuesto = contrato.impuesto_fijo
-        total = calcular_total(alquiler, expensa, None, None, impuesto)
-        from app.model.models import RegistroMensualCreate
-        data = RegistroMensualCreate(
-            id_contratos=contrato.id_contratos,
-            anio=anio,
-            mes=mes,
-            alquiler_calculado=alquiler,
-            expensa_calculada=expensa,
-            impuesto=impuesto,
-            total=total
-        )
-        registro = crud_registros.create_registro(session, data)
-    return registro
+def proximo_periodo(contrato: Contrato) -> Optional[date]:
+    intervalo = contrato.periodicidad_aumento_meses
+    if contrato.tipo_aumento == "SIN_AUMENTO" or intervalo <= 0:
+        return None
+    if contrato.tipo_aumento == "MANUAL" and contrato.porcentaje_aumento <= 0:
+        return None
+    proximo = sumar_meses(periodo_base(contrato), intervalo)
+    limite = contrato.periodo_calendario_procesado if contrato.periodo_ultimo_aumento_debido else None
+    if limite and proximo <= limite:
+        proximo = sumar_meses(proximo, (meses_entre(proximo, limite) // intervalo + 1) * intervalo)
+    return proximo
 
 
-def preparar_registro_mes(session: Session, contrato: Contrato, anio: int, mes: int) -> Tuple[RegistroMensual, Optional[float]]:
-    """
-    Prepara el registro mensual de un contrato para el mes dado:
-    1. Aplica el aumento si corresponde (mutando el contrato).
-    2. Crea (o reutiliza) el registro mensual con los valores congelados.
+CAMPOS_FECHA_REFERENCIA = (
+    "fecha_ultimo_aumento", "periodo_base_recuperado",
+    "periodo_ultimo_aumento_debido", "periodo_calendario_procesado",
+)
+CAMPOS_REFERENCIA = (
+    *CAMPOS_FECHA_REFERENCIA, "ultimo_aumento_anio", "ultimo_aumento_mes",
+    "origen_alquiler_id", "origen_expensa_id",
+)
 
-    Usada por el Dashboard y por la sección Servicios para que ambos
-    generen el registro del mes de la misma forma.
-    Retorna (registro, porcentaje_aplicado).
 
-    Protección: no prepara meses posteriores al mes de fecha_fin del contrato
-    (el mes de vencimiento sigue siendo válido). Levanta HTTPException 409.
-    """
-    if not contrato_vigente_para_mes(contrato, anio, mes):
-        from fastapi import HTTPException
-        raise HTTPException(
-            status_code=409,
-            detail="No se pueden generar meses posteriores a la fecha de "
-                   f"vencimiento ({contrato.fecha_fin.isoformat()}) del contrato",
-        )
-    porcentaje_aplicado = aplicar_aumento_si_corresponde(
-        session, contrato, anio, mes)
-    session.refresh(contrato)
-    registro = get_or_create_registro(session, contrato, anio, mes)
+def guardar_referencia(contrato: Contrato) -> dict:
+    valores = {}
+    for campo in CAMPOS_REFERENCIA:
+        valor = getattr(contrato, campo)
+        valores[campo] = valor.isoformat() if valor is not None and campo in CAMPOS_FECHA_REFERENCIA else valor
+    return valores
 
-    # Guardar porcentaje_aumento_usado en el registro si se aplicó un aumento
-    # y el registro todavía no tiene ese valor guardado.
-    if porcentaje_aplicado is not None and registro.porcentaje_aumento_usado is None:
-        from app.crud.registros import RegistroMensualUpdate
-        crud_registros.update_registro(
-            session, registro.id_registros_mensuales,
-            RegistroMensualUpdate(porcentaje_aumento_usado=porcentaje_aplicado)
-        )
-        registro.porcentaje_aumento_usado = porcentaje_aplicado
 
-    return registro, porcentaje_aplicado
+def restaurar_referencia(contrato: Contrato, valores: dict):
+    for campo in CAMPOS_REFERENCIA:
+        valor = valores.get(campo)
+        setattr(contrato, campo, date.fromisoformat(valor) if valor and campo in CAMPOS_FECHA_REFERENCIA else valor)
 
 
 def contrato_vigente_para_mes(contrato: Contrato, anio: int, mes: int) -> bool:
-    """
-    Indica si el contrato sigue vigente para el mes dado.
-
-    El mes de fecha_fin sigue siendo válido (se puede cobrar); cualquier
-    mes posterior ya no genera registros, servicios ni cobros. El cierre
-    manual del contrato (estado = 'finalizado') se mantiene como acción
-    formal e independiente de esta guarda.
-    """
-    fin = contrato.fecha_fin
-    return (anio, mes) <= (fin.year, fin.month)
+    return mes_de(contrato.fecha_inicio) <= date(anio, mes, 1) <= mes_de(contrato.fecha_fin)
 
 
-def calcular_estado_servicios(contrato: Contrato, registro: RegistroMensual) -> str:
-    """Calcula si los servicios están OK o Pendiente."""
-    if contrato.cobra_agua and registro.agua is None:
-        return "Pendiente"
-    if contrato.cobra_luz and registro.luz is None:
-        return "Pendiente"
-    return "OK"
+def contrato_preparable(contrato: Contrato, periodo: date) -> bool:
+    return (
+        contrato.estado == "activo" and contrato.fecha_inicio <= date.today()
+        and periodo <= mes_actual() and contrato_vigente_para_mes(contrato, periodo.year, periodo.month)
+    )
+
+
+def registro_operable(contrato: Contrato, registro: RegistroMensual) -> bool:
+    return (
+        contrato.fecha_inicio <= date.today() and periodo_de(registro) <= mes_actual()
+        and contrato_vigente_para_mes(contrato, registro.anio, registro.mes)
+    )
 
 
 def corresponde_aumento(contrato: Contrato, anio: int, mes: int) -> bool:
-    """Determina si le corresponde un aumento en el mes/año dado."""
-    if getattr(contrato, 'tipo_aumento', 'MANUAL') == 'SIN_AUMENTO':
-        return False
-    if contrato.periodicidad_aumento_meses == 0:
-        return False
-    # Para ICL: siempre verificar por periodicidad (no depende de porcentaje_aumento)
-    tipo = getattr(contrato, 'tipo_aumento', 'MANUAL')
-    if tipo == 'MANUAL' and contrato.porcentaje_aumento == 0:
-        return False
+    periodo = date(anio, mes, 1)
+    debido = proximo_periodo(contrato)
+    return debido is not None and debido <= periodo and contrato_preparable(contrato, periodo)
 
-    # Si el usuario indicó fecha_ultimo_aumento (contrato en curso), usar esa como base
-    if contrato.fecha_ultimo_aumento is not None:
-        base_anio = contrato.fecha_ultimo_aumento.year
-        base_mes = contrato.fecha_ultimo_aumento.month
-        meses_desde_base = (anio - base_anio) * 12 + (mes - base_mes)
-        return meses_desde_base >= contrato.periodicidad_aumento_meses
 
-    # Si el sistema ya aplicó algún aumento, usar ese registro
-    if contrato.ultimo_aumento_anio is not None and contrato.ultimo_aumento_mes is not None:
-        meses_desde_ultimo = (anio - contrato.ultimo_aumento_anio) * \
-            12 + (mes - contrato.ultimo_aumento_mes)
-        return meses_desde_ultimo >= contrato.periodicidad_aumento_meses
+def total_efectivo_registro(registro: RegistroMensual) -> int:
+    alquiler = registro.alquiler_override if registro.alquiler_override is not None else registro.alquiler_calculado
+    expensa = registro.expensa_override if registro.expensa_override is not None else registro.expensa_calculada
+    conceptos = (
+        expensa if registro.cobra_expensa is not False else None,
+        registro.agua if registro.cobra_agua is not False else None,
+        registro.luz if registro.cobra_luz is not False else None,
+        registro.impuesto,
+    )
+    return alquiler + sum(valor for valor in conceptos if valor is not None)
 
-    # Sin historial: usar fecha_inicio como base (comportamiento original).
-    # Cubre tanto contratos nuevos como contratos cargados pocos días después de su inicio.
-    # Si el contrato es realmente antiguo, el usuario puede indicar fecha_ultimo_aumento para corregir la base.
-    inicio = contrato.fecha_inicio
-    meses_desde_inicio = (anio - inicio.year) * 12 + (mes - inicio.month)
-    return meses_desde_inicio > 0 and meses_desde_inicio % contrato.periodicidad_aumento_meses == 0
+
+def cobra_servicio(contrato: Contrato, registro: RegistroMensual, servicio: str) -> bool:
+    bandera = getattr(registro, f"cobra_{servicio}")
+    if bandera is not None:
+        return bandera
+    if getattr(registro, servicio) is not None:
+        return True
+    return not registro.pagado and periodo_de(registro) == mes_actual() and getattr(contrato, f"cobra_{servicio}")
+
+
+def servicio_editable(contrato: Contrato, registro: RegistroMensual, servicio: str) -> bool:
+    bandera = f"cobra_{servicio}"
+    return cobra_servicio(contrato, registro, servicio) or (
+        getattr(registro, bandera) is None and getattr(contrato, bandera)
+    )
+
+
+def calcular_estado_servicios(contrato: Contrato, registro: RegistroMensual) -> str:
+    pendientes = any(
+        cobra_servicio(contrato, registro, servicio) and getattr(registro, servicio) is None
+        for servicio in ("agua", "luz")
+    )
+    return "Pendiente" if pendientes else "OK"
+
+
+def vista_registro(contrato: Contrato, registro: RegistroMensual) -> RegistroMensualRead:
+    vista = RegistroMensualRead.model_validate(registro)
+    vista.cobra_agua = cobra_servicio(contrato, registro, "agua")
+    vista.cobra_luz = cobra_servicio(contrato, registro, "luz")
+    if vista.cobra_expensa is None:
+        vista.cobra_expensa = (
+            vista.expensa_override is not None or vista.expensa_calculada is not None
+            or (not registro.pagado and periodo_de(registro) == mes_actual() and contrato.cobra_expensa)
+        )
+    return vista
+
+
+class _ConsultaICL(Exception):
+    def __init__(self, contrato: Contrato, base: date, debido: date):
+        self.contrato = contrato
+        self.base = base
+        self.debido = debido
+
+
+def operacion_mensual(session: Session, operacion):
+    """Repite la planificación con los índices obtenidos fuera de la transacción."""
+    datos = {}
+    for _ in range(4):
+        iniciar_escritura(session)
+        try:
+            resultado = operacion(datos)
+            session.commit()
+            return resultado
+        except _ConsultaICL as consulta:
+            session.rollback()
+            base, debido = consulta.base, consulta.debido
+            datos[base, debido] = _calcular_icl_aumento(
+                consulta.contrato, base.year, base.month, debido.year, debido.month
+            )
+        except Exception:
+            session.rollback()
+            raise
+    raise HTTPException(status_code=409, detail="El contrato cambió durante la consulta del ICL. Volvé a intentar.")
+
+
+def crear_propuesta(
+    contrato: Contrato, efectivo: date, debido: Optional[date], datos: dict, *, referencia: Optional[dict]
+) -> Tuple[Optional[HistorialAumento], bool]:
+    icl = None
+    if contrato.tipo_aumento == "ICL":
+        if debido is None:
+            raise HTTPException(status_code=409, detail="Falta el período contractual del ICL.")
+        base = sumar_meses(debido, -contrato.periodicidad_aumento_meses)
+        if (base, debido) not in datos:
+            raise _ConsultaICL(Contrato.model_validate(contrato.model_dump(exclude={'archivo_blob'})), base, debido)
+        icl = datos[base, debido]
+        if icl["icl_pendiente"]:
+            return None, True
+        factor = icl["icl_coeficiente"]
+    else:
+        factor = 1 + contrato.porcentaje_aumento / 100
+    anterior = contrato.alquiler_base_actual
+    expensa = contrato.expensa_base_actual if contrato.cobra_expensa else None
+    propuesto = round(anterior * factor)
+    expensa_propuesta = round(expensa * factor) if expensa is not None else None
+    if propuesto < anterior or (expensa_propuesta is not None and expensa_propuesta < expensa):
+        return None, False
+    porcentaje = (factor - 1) * 100 if icl else contrato.porcentaje_aumento
+    porcentaje_expensa = porcentaje if expensa_propuesta is not None else None
+    return HistorialAumento(
+        id_contratos=contrato.id_contratos, anio=efectivo.year, mes=efectivo.month,
+        tipo_aumento=contrato.tipo_aumento, periodo_debido=debido, referencia_previa=referencia,
+        alquiler_anterior=anterior, alquiler_propuesto=propuesto, alquiler_aplicado=propuesto,
+        porcentaje_alquiler_propuesto=porcentaje, porcentaje_alquiler_aplicado=porcentaje,
+        expensa_anterior=expensa, expensa_propuesta=expensa_propuesta, expensa_aplicada=expensa_propuesta,
+        porcentaje_expensa_propuesto=porcentaje_expensa, porcentaje_expensa_aplicado=porcentaje_expensa,
+        ajuste_manual_alquiler=False, ajuste_manual_expensa=False,
+        coeficiente_icl=icl["icl_coeficiente"] if icl else None,
+        icl_inicial=icl["icl_inicial"] if icl else None,
+        icl_final=icl["icl_final"] if icl else None,
+        fecha_icl_inicial=date.fromisoformat(icl["fecha_icl_inicial"]) if icl else None,
+        fecha_icl_final=date.fromisoformat(icl["fecha_icl_final"]) if icl else None,
+    ), False
+
+
+def aplicar_propuesta(session: Session, contrato: Contrato, historial: HistorialAumento, procesado: date):
+    session.add(historial)
+    session.flush()
+    contrato.alquiler_base_actual = historial.alquiler_aplicado
+    contrato.origen_alquiler_id = historial.id_historial_aumentos
+    if historial.expensa_aplicada is not None:
+        contrato.expensa_base_actual = historial.expensa_aplicada
+        contrato.origen_expensa_id = historial.id_historial_aumentos
+    contrato.fecha_ultimo_aumento = periodo_de(historial)
+    contrato.ultimo_aumento_anio, contrato.ultimo_aumento_mes = historial.anio, historial.mes
+    contrato.periodo_ultimo_aumento_debido = historial.periodo_debido
+    contrato.periodo_calendario_procesado = procesado if historial.periodo_debido else None
+    session.add(contrato)
+
+
+def _registro_del_mes(session: Session, contrato: Contrato, periodo: date) -> RegistroMensual:
+    registro = crud_registros.get_registro(session, contrato.id_contratos, periodo.year, periodo.month)
+    if registro is not None:
+        return registro
+    registro = RegistroMensual(
+        id_contratos=contrato.id_contratos, anio=periodo.year, mes=periodo.month,
+        alquiler_calculado=contrato.alquiler_base_actual,
+        expensa_calculada=contrato.expensa_base_actual if contrato.cobra_expensa else None,
+        cobra_expensa=contrato.cobra_expensa, cobra_agua=contrato.cobra_agua, cobra_luz=contrato.cobra_luz,
+        origen_alquiler_id=contrato.origen_alquiler_id, origen_expensa_id=contrato.origen_expensa_id,
+        impuesto=contrato.impuesto_fijo, total=0,
+    )
+    registro.total = total_efectivo_registro(registro)
+    session.add(registro)
+    return registro
+
+
+def preparar_aumento(session: Session, contrato: Contrato, periodo: date, datos: dict) -> Optional[float]:
+    reintento = contrato.periodo_recalculo_efectivo
+    efectivo = reintento or periodo
+    debido = contrato.periodo_recalculo_debido or proximo_periodo(contrato)
+    if debido is None or debido > efectivo or not contrato_preparable(contrato, efectivo):
+        return None
+    registro = crud_registros.get_registro(session, contrato.id_contratos, efectivo.year, efectivo.month)
+    if (registro and registro.pagado) or crud_historial.get_by_contrato_periodo(
+        session, contrato.id_contratos, efectivo.year, efectivo.month
+    ):
+        return None
+    if reintento and registro is None:
+        raise HTTPException(status_code=409, detail="Falta el registro mensual pendiente de recalcular con ICL.")
+    historial, esperar = crear_propuesta(contrato, efectivo, debido, datos, referencia=guardar_referencia(contrato))
+    if esperar:
+        return None
+    if contrato.periodo_recalculo_debido:
+        contrato.periodo_recalculo_debido = contrato.periodo_recalculo_efectivo = None
+    if historial is None:
+        return None
+    origen_alquiler, origen_expensa = contrato.origen_alquiler_id, contrato.origen_expensa_id
+    alquiler_anterior, expensa_anterior = contrato.alquiler_base_actual, contrato.expensa_base_actual
+    aplicar_propuesta(session, contrato, historial, max(efectivo, periodo))
+    registro = registro or _registro_del_mes(session, contrato, efectivo)
+    registro.alquiler_calculado = historial.alquiler_aplicado
+    registro.origen_alquiler_id = historial.id_historial_aumentos
+    if historial.expensa_aplicada is not None and registro.cobra_expensa is not False:
+        registro.expensa_calculada = historial.expensa_aplicada
+        registro.origen_expensa_id = historial.id_historial_aumentos
+    registro.porcentaje_aumento_usado = historial.porcentaje_alquiler_aplicado
+    registro.total = total_efectivo_registro(registro)
+    if reintento:
+        for posterior in crud_registros.get_registros_by_contrato(session, contrato.id_contratos):
+            if posterior.pagado or periodo_de(posterior) <= efectivo:
+                continue
+            cambio = False
+            if posterior.origen_alquiler_id == origen_alquiler and posterior.alquiler_calculado == alquiler_anterior:
+                posterior.alquiler_calculado = historial.alquiler_aplicado
+                posterior.origen_alquiler_id = historial.id_historial_aumentos
+                cambio = True
+            if (
+                historial.expensa_aplicada is not None and posterior.cobra_expensa is not False
+                and posterior.origen_expensa_id == origen_expensa and posterior.expensa_calculada == expensa_anterior
+            ):
+                posterior.expensa_calculada = historial.expensa_aplicada
+                posterior.origen_expensa_id = historial.id_historial_aumentos
+                cambio = True
+            if cambio:
+                posterior.total = total_efectivo_registro(posterior)
+    return round(historial.porcentaje_alquiler_aplicado, 10)
+
+
+def get_or_create_registro(session: Session, contrato: Contrato, anio: int, mes: int) -> RegistroMensual:
+    iniciar_escritura(session)
+    session.refresh(contrato)
+    registro = _registro_del_mes(session, contrato, date(anio, mes, 1))
+    session.commit()
+    return registro
+
+
+def preparar_registro_mes(
+    session: Session, contrato: Contrato, anio: int, mes: int, *, omitir_fuera: bool = False
+) -> Tuple[Optional[RegistroMensual], Optional[float]]:
+    periodo = date(anio, mes, 1)
+
+    def preparar(datos):
+        session.refresh(contrato)
+        if not contrato_preparable(contrato, periodo):
+            if contrato.periodo_recalculo_efectivo and contrato.estado == "activo":
+                preparar_aumento(session, contrato, periodo, datos)
+            if omitir_fuera:
+                return None, None
+            raise HTTPException(status_code=409, detail="El registro está fuera de la vigencia del contrato.")
+        porcentaje = preparar_aumento(session, contrato, periodo, datos)
+        return _registro_del_mes(session, contrato, periodo), porcentaje
+
+    return operacion_mensual(session, preparar)
 
 
 def aplicar_aumento_si_corresponde(session: Session, contrato: Contrato, anio: int, mes: int) -> Optional[float]:
-    """
-    Aplica el aumento al contrato si corresponde y registra el evento en
-    historial_aumentos con estado PENDIENTE (se consolida al cobrar el mes).
+    def aplicar(datos):
+        session.refresh(contrato)
+        return preparar_aumento(session, contrato, date(anio, mes, 1), datos)
 
-    Protecciones:
-      - tipo_aumento == SIN_AUMENTO: nunca aplica ni registra nada.
-      - Si el período (anio, mes) es posterior al mes de fecha_fin: no aplica.
-        (Si cae en el mismo mes de vencimiento, sí puede aplicarse.)
-      - Idempotencia: si ya existe historial para (contrato, anio, mes), no
-        re-aplica ni modifica la propuesta congelada.
-      - ICL pendiente (datos BCRA incompletos): no muta nada, no registra nada.
-
-    Consistencia: historial + mutación del contrato se commitean juntos.
-    Retorna el porcentaje aplicado (para el legacy porcentaje_aumento_usado),
-    o None si no se aplicó ningún aumento.
-    """
-    from app.crud import historial_aumentos as crud_historial
-    from app.model.models import HistorialAumento
-
-    tipo = getattr(contrato, 'tipo_aumento', 'MANUAL')
-
-    if tipo == 'SIN_AUMENTO':
-        return None
-
-    if not corresponde_aumento(contrato, anio, mes):
-        return None
-
-    # Protección por vencimiento: un aumento cuyo período de vigencia cae en
-    # un mes posterior al mes de fecha_fin no se aplica nunca.
-    fin = contrato.fecha_fin
-    if (anio, mes) > (fin.year, fin.month):
-        return None
-
-    # Idempotencia: el evento ya fue generado para este contrato/período;
-    # la propuesta congelada no se recalcula ni se duplica.
-    if crud_historial.get_by_contrato_periodo(
-            session, contrato.id_contratos, anio, mes) is not None:
-        return None
-
-    # Capturar los montos vigentes ANTES de mutar el contrato
-    alquiler_anterior = contrato.alquiler_base_actual
-    expensa_anterior = (
-        contrato.expensa_base_actual
-        if contrato.cobra_expensa and contrato.expensa_base_actual is not None
-        else None
-    )
-
-    icl_info: Optional[Dict[str, Any]] = None
-    porcentaje_usado: Optional[float] = None
-    if tipo == 'ICL':
-        # Determinar base del período ICL
-        if contrato.fecha_ultimo_aumento is not None:
-            base_anio = contrato.fecha_ultimo_aumento.year
-            base_mes = contrato.fecha_ultimo_aumento.month
-        elif contrato.ultimo_aumento_anio is not None and contrato.ultimo_aumento_mes is not None:
-            base_anio = contrato.ultimo_aumento_anio
-            base_mes = contrato.ultimo_aumento_mes
-        else:
-            base_anio = contrato.fecha_inicio.year
-            base_mes = contrato.fecha_inicio.month
-
-        icl_info = _calcular_icl_aumento(
-            contrato, base_anio, base_mes, anio, mes)
-        if icl_info.get("icl_pendiente"):
-            return None
-        factor = icl_info["icl_coeficiente"]
-        porcentaje_usado = icl_info["porcentaje"]
-    else:
-        # MANUAL
-        factor = 1 + (contrato.porcentaje_aumento / 100)
-        porcentaje_usado = contrato.porcentaje_aumento
-
-    # Propuesta (a partir de acá, congelada para siempre en el historial)
-    alquiler_propuesto = round(alquiler_anterior * factor)
-    expensa_propuesta = (
-        round(expensa_anterior * factor) if expensa_anterior is not None
-        else None
-    )
-    porcentaje_propuesto = (factor - 1) * 100
-
-    # Validaciones de negocio: un aumento nunca deja montos por debajo del
-    # valor anterior (bloquea, por ejemplo, variaciones ICL negativas).
-    if alquiler_propuesto < alquiler_anterior:
-        return None
-    if expensa_propuesta is not None and expensa_anterior is not None \
-            and expensa_propuesta < expensa_anterior:
-        return None
-
-    historial = HistorialAumento(
-        id_contratos=contrato.id_contratos,
-        anio=anio,
-        mes=mes,
-        estado="PENDIENTE",
-        tipo_aumento=tipo,
-        alquiler_anterior=alquiler_anterior,
-        alquiler_propuesto=alquiler_propuesto,
-        alquiler_aplicado=alquiler_propuesto,
-        porcentaje_alquiler_propuesto=porcentaje_propuesto,
-        porcentaje_alquiler_aplicado=porcentaje_propuesto,
-        expensa_anterior=expensa_anterior,
-        expensa_propuesta=expensa_propuesta,
-        expensa_aplicada=expensa_propuesta,
-        porcentaje_expensa_propuesto=(
-            porcentaje_propuesto if expensa_propuesta is not None else None),
-        porcentaje_expensa_aplicado=(
-            porcentaje_propuesto if expensa_propuesta is not None else None),
-        coeficiente_icl=(
-            icl_info["icl_coeficiente"] if icl_info else None),
-        icl_inicial=(icl_info["icl_inicial"] if icl_info else None),
-        icl_final=(icl_info["icl_final"] if icl_info else None),
-        fecha_icl_inicial=(
-            date.fromisoformat(icl_info["fecha_icl_inicial"]) if icl_info else None),
-        fecha_icl_final=(
-            date.fromisoformat(icl_info["fecha_icl_final"]) if icl_info else None),
-    )
-
-    # Mutación del contrato + historial en un único commit
-    contrato.alquiler_base_actual = alquiler_propuesto
-    if expensa_propuesta is not None:
-        contrato.expensa_base_actual = expensa_propuesta
-    contrato.ultimo_aumento_anio = anio
-    contrato.ultimo_aumento_mes = mes
-    # Actualizar tambien la fecha de ultimo aumento: queda como base del
-    # proximo periodo y evita que el mismo aumento se vuelva a aplicar
-    # cada vez que se abre el Dashboard en el mes de vigencia.
-    contrato.fecha_ultimo_aumento = date(anio, mes, 1)
-    session.add(historial)
-    session.add(contrato)
-    session.commit()
-    session.refresh(contrato)
-
-    # Nota: el porcentaje_aumento_usado (legacy) se guarda en el registro
-    # mensual DESPUÉS de que este se crea (en el caller, ej. dashboard).
-    return porcentaje_usado
+    return operacion_mensual(session, aplicar)
 
 
-def rebasar_aumento_pendiente(
-    session: Session,
-    contrato: Contrato,
-    alquiler_editado: bool,
-    expensa_editada: bool,
-) -> Optional["HistorialAumento"]:  # noqa: F821
-    """
-    Re-calcula el aumento PENDIENTE del contrato cuando el usuario corrige los
-    montos vigentes editando el contrato.
-
-    El aumento ya aplicado dejó el contrato con el monto aumentado, así que el
-    monto que el usuario carga al editar se interpreta como el monto *anterior*
-    al aumento: pasa a ser `*_anterior` y la propuesta se recalcula con el
-    porcentaje congelado del evento (no con la configuración actual del
-    contrato, que puede haber cambiado). El contrato queda con el monto
-    resultante y el registro mensual del período se sincroniza.
-
-    Solo se re-basa el concepto efectivamente editado, solo el PENDIENTE más
-    reciente (los viejos, con un aumento posterior ya generado, no se tocan:
-    misma regla que `modificar_aumento_pendiente`) y solo si su período es el
-    mes en curso o posterior.
-
-    Devuelve el historial actualizado, o None si no hay nada que re-basar.
-    """
-    from app.crud import historial_aumentos as crud_historial
-
-    historial = crud_historial.get_ultimo_pendiente(
-        session, contrato.id_contratos)
-    if not historial:
-        return None
-
-    # Los meses anteriores quedan congelados con sus montos históricos: solo
-    # se re-calcula el aumento del mes en curso (o posterior), igual que la
-    # sincronización de registros mensuales.
-    if (historial.anio, historial.mes) < get_mes_actual():
-        return None
-
-    # El registro del período debe existir y estar sin cobrar: un mes cobrado
-    # es histórico (y su aumento ya estaría CONSOLIDADO).
-    registro = crud_registros.get_registro(
-        session, historial.id_contratos, historial.anio, historial.mes)
-    if not registro or registro.pagado:
-        return None
-
-    cambio = False
-
-    if alquiler_editado:
-        factor = 1 + (historial.porcentaje_alquiler_propuesto / 100)
-        historial.alquiler_anterior = contrato.alquiler_base_actual
-        historial.alquiler_propuesto = round(
-            contrato.alquiler_base_actual * factor)
-        historial.alquiler_aplicado = historial.alquiler_propuesto
-        historial.porcentaje_alquiler_aplicado = historial.porcentaje_alquiler_propuesto
-        contrato.alquiler_base_actual = historial.alquiler_propuesto
-        registro.alquiler_calculado = historial.alquiler_aplicado
-        registro.porcentaje_aumento_usado = historial.porcentaje_alquiler_aplicado
-        cambio = True
-
-    if expensa_editada and historial.expensa_anterior is not None \
-            and contrato.cobra_expensa and contrato.expensa_base_actual is not None:
-        porcentaje = historial.porcentaje_expensa_propuesto or 0.0
-        factor = 1 + (porcentaje / 100)
-        historial.expensa_anterior = contrato.expensa_base_actual
-        historial.expensa_propuesta = round(
-            contrato.expensa_base_actual * factor)
-        historial.expensa_aplicada = historial.expensa_propuesta
-        historial.porcentaje_expensa_aplicado = historial.porcentaje_expensa_propuesto
-        contrato.expensa_base_actual = historial.expensa_propuesta
-        registro.expensa_calculada = historial.expensa_aplicada
-        cambio = True
-
-    if not cambio:
-        return None
-
-    historial.fecha_actualizacion = datetime.now()
-    registro.total = total_efectivo_registro(registro)
-    session.add(historial)
-    session.add(contrato)
-    session.add(registro)
-    session.commit()
-    session.refresh(historial)
-    session.refresh(contrato)
-    return historial
+def cobro_bloqueado_icl(contrato: Contrato, registro: RegistroMensual) -> bool:
+    if contrato.tipo_aumento != "ICL" or contrato.periodo_recalculo_debido is None:
+        return False
+    efectivo = contrato.periodo_recalculo_efectivo or mes_actual()
+    return periodo_de(registro) >= efectivo
 
 
-def modificar_aumento_pendiente(session: Session, id_historial_aumentos: int, data) -> RegistroMensual:
-    """
-    Modifica los montos aplicados de un aumento en estado PENDIENTE.
-
-    El usuario edita directamente los montos (no los porcentajes): los
-    porcentajes aplicados se recalculan siempre en el backend como
-    ((aplicado - anterior) / anterior) * 100.
-
-    Reglas:
-      - Solo PENDIENTE es editable; CONSOLIDADO se rechaza (inmutable).
-      - monto_aplicado >= monto_anterior (puede ser <, = o > que el propuesto).
-      - *_anterior, *_propuesto y porcentajes propuestos quedan congelados.
-      - Sincroniza contrato (base_actual) y registro mensual del período
-        (calculado + total, preservando overrides) en un único commit.
-      - Los registros posteriores sin cobrar (atrasados o del mes en curso)
-        se generaron con el monto anterior del contrato y heredan el aplicado;
-        los ya cobrados no se tocan.
-      - Si no existe el registro mensual del período (inconsistencia), aborta
-        sin cambios parciales.
-
-    `data` es un HistorialAumentoUpdate: solo los campos con valor distinto de
-    None se aplican, permitiendo modificar alquiler y/o expensa de forma
-    independiente.
-    """
-    from fastapi import HTTPException
-    from app.crud import historial_aumentos as crud_historial
-    from app.model.models import HistorialAumento, HistorialAumentoUpdate
-
+def modificar_aumento_pendiente(
+    session: Session, id_historial_aumentos: int, data: HistorialAumentoUpdate
+) -> RegistroMensual:
+    iniciar_escritura(session)
     historial = session.get(HistorialAumento, id_historial_aumentos)
-    if not historial:
+    if historial is None:
         raise HTTPException(status_code=404, detail="Aumento no encontrado")
-
-    # Protección real en backend: un aumento CONSOLIDADO es histórico e
-    # inmutable, sin importar lo que muestre el frontend.
+    if historial.estado == "CONSOLIDADO":
+        raise HTTPException(status_code=409, detail="El aumento está CONSOLIDADO y no puede modificarse.")
     if historial.estado != "PENDIENTE":
+        raise HTTPException(status_code=409, detail="Solo se pueden modificar aumentos PENDIENTES.")
+    if crud_historial.existe_posterior(session, historial.id_contratos, historial.anio, historial.mes):
         raise HTTPException(
             status_code=409,
-            detail="El aumento está CONSOLIDADO y no puede modificarse",
+            detail="No se puede modificar un aumento de un mes anterior al último aumento generado del contrato",
         )
-
-    # Protección de la cadena histórica: si ya existe un aumento posterior
-    # para este contrato, el PENDIENTE viejo solo puede cobrarse/consolidarse,
-    # no modificarse (modificarlo rompería la continuidad de los montos).
-    if crud_historial.existe_posterior(
-            session, historial.id_contratos, historial.anio, historial.mes):
-        raise HTTPException(
-            status_code=409,
-            detail="No se puede modificar un aumento de un mes anterior al "
-                   "último aumento generado del contrato",
-        )
-
-    if data.alquiler_aplicado is None and data.expensa_aplicada is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Debe indicar al menos un monto a aplicar",
-        )
-
-    # Validación de negocio: nunca por debajo del monto anterior.
-    if data.alquiler_aplicado is not None \
-            and data.alquiler_aplicado < historial.alquiler_anterior:
-        raise HTTPException(
-            status_code=400,
-            detail="El nuevo monto de alquiler no puede ser inferior al monto anterior",
-        )
-    if data.expensa_aplicada is not None \
-            and historial.expensa_anterior is not None \
-            and data.expensa_aplicada < historial.expensa_anterior:
-        raise HTTPException(
-            status_code=400,
-            detail="El nuevo monto de expensa no puede ser inferior al monto anterior",
-        )
-
-    # El registro mensual del período debe existir (se creó al generar el
-    # aumento). Si falta es una inconsistencia: abortar sin cambios parciales.
-    registro = crud_registros.get_registro(
-        session, historial.id_contratos, historial.anio, historial.mes)
-    if not registro:
-        raise HTTPException(
-            status_code=409,
-            detail="No existe el registro mensual del período del aumento; "
-                   "no se puede modificar",
-        )
-    if registro.pagado:
-        raise HTTPException(
-            status_code=409,
-            detail="El registro mensual del período ya está pagado; "
-                   "no se puede modificar el aumento",
-        )
-
-    def _porcentaje(monto_anterior: int, monto_aplicado: int) -> float:
-        if not monto_anterior:
-            return 0.0
-        return round(((monto_aplicado - monto_anterior) / monto_anterior) * 100, 2)
-
-    # 1) Historial: actualizar aplicados + porcentajes recalculados.
-    if data.alquiler_aplicado is not None:
-        historial.alquiler_aplicado = data.alquiler_aplicado
-        historial.porcentaje_alquiler_aplicado = _porcentaje(
-            historial.alquiler_anterior, data.alquiler_aplicado)
-    if data.expensa_aplicada is not None:
-        if historial.expensa_anterior is not None:
-            historial.expensa_aplicada = data.expensa_aplicada
-            historial.porcentaje_expensa_aplicado = _porcentaje(
-                historial.expensa_anterior, data.expensa_aplicada)
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="El aumento no tiene expensa",
-            )
-    historial.fecha_actualizacion = datetime.now()
-    session.add(historial)
-
-    # 2) Contrato: la base de futuros aumentos pasa a ser el monto realmente
-    #    aplicado (no se toca *_base_inicial, ni fechas de último aumento).
     contrato = session.get(Contrato, historial.id_contratos)
-    if not contrato:
+    if contrato is None:
         raise HTTPException(status_code=404, detail="Contrato no encontrado")
-    contrato.alquiler_base_actual = historial.alquiler_aplicado
-    if historial.expensa_aplicada is not None:
-        contrato.expensa_base_actual = historial.expensa_aplicada
-    session.add(contrato)
+    if contrato.estado != "activo":
+        raise HTTPException(status_code=409, detail="El contrato está finalizado.")
+    if not contrato_vigente_para_mes(contrato, historial.anio, historial.mes):
+        raise HTTPException(status_code=409, detail="El aumento está fuera de la vigencia del contrato.")
+    if contrato.periodo_recalculo_debido:
+        raise HTTPException(status_code=409, detail="Hay un aumento posterior pendiente de recalcular.")
+    registro = crud_registros.get_registro(session, historial.id_contratos, historial.anio, historial.mes)
+    if registro is None or registro.pagado:
+        raise HTTPException(status_code=409, detail="El aumento debe tener un registro mensual sin pagar.")
 
-    # 3) Registro mensual: congelar los montos aplicados y recalcular el total
-    #    con la lógica común (override ?? calculado). Los overrides NO se
-    #    tocan. Se actualiza también el porcentaje_aumento_usado (legacy).
-    registro.alquiler_calculado = historial.alquiler_aplicado
-    if historial.expensa_aplicada is not None:
-        registro.expensa_calculada = historial.expensa_aplicada
-    registro.porcentaje_aumento_usado = historial.porcentaje_alquiler_aplicado
-    registro.total = total_efectivo_registro(registro)
-    session.add(registro)
+    conceptos = []
+    if data.alquiler_aplicado is not None:
+        conceptos.append(("alquiler", "alquiler_aplicado", data.alquiler_aplicado))
+    if data.expensa_aplicada is not None:
+        conceptos.append(("expensa", "expensa_aplicada", data.expensa_aplicada))
+    if not conceptos:
+        raise HTTPException(status_code=400, detail="Debe indicar al menos un monto a aplicar")
 
-    # 4) Registros posteriores sin cobrar: como no hay aumentos posteriores
-    #    (existe_posterior), todos derivan de este y cobran el aplicado.
-    for posterior in crud_registros.get_registros_by_contrato(
-            session, historial.id_contratos):
-        if posterior.pagado or \
-                (posterior.anio, posterior.mes) <= (historial.anio, historial.mes):
-            continue
-        posterior.alquiler_calculado = historial.alquiler_aplicado
-        if historial.expensa_aplicada is not None and contrato.cobra_expensa:
-            posterior.expensa_calculada = historial.expensa_aplicada
-        posterior.total = total_efectivo_registro(posterior)
-        session.add(posterior)
+    posteriores = crud_registros.get_registros_by_contrato(session, historial.id_contratos)
+    for concepto, aplicado, monto in conceptos:
+        anterior = getattr(historial, f"{concepto}_anterior")
+        if anterior is None:
+            raise HTTPException(status_code=400, detail="El aumento no tiene expensa")
+        if monto < anterior:
+            raise HTTPException(status_code=400, detail=f"El nuevo monto de {concepto} no puede ser inferior al monto anterior")
 
-    # Commit único: historial + contrato + registros quedan consistentes o no
-    # se aplica ningún cambio.
+        calculado = "alquiler_calculado" if concepto == "alquiler" else "expensa_calculada"
+        base = f"{concepto}_base_actual"
+        origen = f"origen_{concepto}_id"
+        monto_previo = getattr(historial, aplicado)
+        evento_id = historial.id_historial_aumentos
+        legacy = historial.referencia_previa is None
+        if getattr(contrato, origen) == evento_id or (legacy and getattr(contrato, base) == monto_previo):
+            if concepto != "expensa" or contrato.cobra_expensa:
+                setattr(contrato, base, monto)
+                setattr(contrato, origen, evento_id)
+        setattr(historial, aplicado, monto)
+        setattr(historial, f"ajuste_manual_{concepto}", True)
+        porcentaje = round((monto - anterior) / anterior * 100, 2) if anterior else 0.0
+        setattr(historial, f"porcentaje_{concepto}_aplicado", porcentaje)
+        if concepto == "alquiler":
+            registro.porcentaje_aumento_usado = porcentaje
+        for fila in posteriores:
+            if fila.pagado or periodo_de(fila) < periodo_de(historial):
+                continue
+            if concepto == "expensa" and fila.cobra_expensa is False:
+                continue
+            coincide_legacy = getattr(fila, origen) is None and getattr(fila, calculado) == monto_previo
+            if fila is registro or getattr(fila, origen) == evento_id or (legacy and coincide_legacy):
+                setattr(fila, calculado, monto)
+                setattr(fila, origen, evento_id)
+                fila.total = total_efectivo_registro(fila)
+
+    historial.fecha_actualizacion = datetime.now()
     session.commit()
-    session.refresh(historial)
     session.refresh(registro)
     return registro
 
 
 def calcular_proximo_aumento(contrato: Contrato) -> Dict[str, Any]:
-    """
-    Calcula el próximo aumento para un contrato activo.
-
-    Para contratos MANUAL: misma lógica anterior.
-    Para contratos ICL: consulta la API del BCRA y devuelve el estado
-    correspondiente (calculado o pendiente de datos).
-    """
-    tipo = getattr(contrato, 'tipo_aumento', 'MANUAL')
-
-    if tipo == 'SIN_AUMENTO':
-        return {
-            "proximo_anio": None, "proximo_mes": None,
-            "alquiler_actual": contrato.alquiler_base_actual, "alquiler_nuevo": None,
-            "requires_fecha_ultimo": False,
-            "tipo_aumento": tipo,
-            "aumento_fuera_de_contrato": False,
-        }
-
-    if contrato.periodicidad_aumento_meses == 0:
-        return {
-            "proximo_anio": None, "proximo_mes": None,
-            "alquiler_actual": contrato.alquiler_base_actual, "alquiler_nuevo": None,
-            "requires_fecha_ultimo": False,
-            "tipo_aumento": tipo,
-            "aumento_fuera_de_contrato": False,
-        }
-    if tipo == 'MANUAL' and contrato.porcentaje_aumento == 0:
-        return {
-            "proximo_anio": None, "proximo_mes": None,
-            "alquiler_actual": contrato.alquiler_base_actual, "alquiler_nuevo": None,
-            "requires_fecha_ultimo": False,
-            "tipo_aumento": tipo,
-            "aumento_fuera_de_contrato": False,
-        }
-
-    # Determinar la base (mismo orden que corresponde_aumento)
-    if contrato.fecha_ultimo_aumento is not None:
-        base_anio = contrato.fecha_ultimo_aumento.year
-        base_mes = contrato.fecha_ultimo_aumento.month
-    elif contrato.ultimo_aumento_anio is not None and contrato.ultimo_aumento_mes is not None:
-        base_anio = contrato.ultimo_aumento_anio
-        base_mes = contrato.ultimo_aumento_mes
-    else:
-        base_anio = contrato.fecha_inicio.year
-        base_mes = contrato.fecha_inicio.month
-
-    total_meses = base_mes + contrato.periodicidad_aumento_meses
-    proximo_anio = base_anio + (total_meses - 1) // 12
-    proximo_mes = ((total_meses - 1) % 12) + 1
-    fecha_vigencia = date(proximo_anio, proximo_mes, 1)
-    hoy = date.today()
-
-    # Si el próximo aumento cae en un mes posterior al mes de vencimiento
-    # del contrato, no se aplicará nunca: el contrato termina antes.
-    fin = contrato.fecha_fin
-    aumento_fuera_de_contrato = (proximo_anio, proximo_mes) > (fin.year, fin.month)
-
-    if tipo == 'ICL':
-        icl_info = _calcular_icl_aumento(
-            contrato, base_anio, base_mes, proximo_anio, proximo_mes)
-        resultado: Dict[str, Any] = {
-            "proximo_anio": proximo_anio,
-            "proximo_mes": proximo_mes,
-            "fecha_vigencia": fecha_vigencia.isoformat(),
-            "alquiler_actual": contrato.alquiler_base_actual,
-            "expensa_actual": contrato.expensa_base_actual,
-            "requires_fecha_ultimo": False,
-            "tipo_aumento": "ICL",
-            "aumento_fuera_de_contrato": aumento_fuera_de_contrato,
-        }
-        resultado.update(icl_info)
-        if not icl_info.get("icl_pendiente"):
-            resultado["alquiler_nuevo"] = icl_info.get("alquiler_nuevo")
-            resultado["expensa_nueva"] = icl_info.get("expensa_nueva")
-            resultado["porcentaje"] = icl_info.get("porcentaje")
-            # Estado intermedio: ya hay datos suficientes para calcular,
-            # pero el nuevo valor entra en vigencia recién en fecha_vigencia.
-            resultado["icl_calculado"] = fecha_vigencia > hoy
-            # Mantiene compatibilidad para estado aplicado/en fecha.
-            resultado["icl_aplicable"] = fecha_vigencia <= hoy
-        else:
-            resultado["alquiler_nuevo"] = None
-            resultado["expensa_nueva"] = None
-            resultado["porcentaje"] = None
-            resultado["icl_calculado"] = False
-            resultado["icl_aplicable"] = False
-        return resultado
-
-    # MANUAL
-    factor = 1 + (contrato.porcentaje_aumento / 100)
-    alquiler_nuevo = round(contrato.alquiler_base_actual * factor)
-    expensa_nueva = (
-        round(contrato.expensa_base_actual * factor)
-        if contrato.cobra_expensa and contrato.expensa_base_actual
-        else None
-    )
-
-    return {
-        "proximo_anio": proximo_anio,
-        "proximo_mes": proximo_mes,
+    tipo = contrato.tipo_aumento
+    proximo = contrato.periodo_recalculo_debido or proximo_periodo(contrato)
+    resultado = {
+        "proximo_anio": proximo.year if proximo else None,
+        "proximo_mes": proximo.month if proximo else None,
         "alquiler_actual": contrato.alquiler_base_actual,
-        "alquiler_nuevo": alquiler_nuevo,
-        "expensa_actual": contrato.expensa_base_actual,
-        "expensa_nueva": expensa_nueva,
-        "porcentaje": contrato.porcentaje_aumento,
+        "expensa_actual": contrato.expensa_base_actual if contrato.cobra_expensa else None,
+        "alquiler_nuevo": None,
         "requires_fecha_ultimo": False,
-        "tipo_aumento": "MANUAL",
-        "icl_pendiente": False,
-        "aumento_fuera_de_contrato": aumento_fuera_de_contrato,
+        "tipo_aumento": tipo,
+        "aumento_fuera_de_contrato": False,
     }
+    if proximo is None:
+        return resultado
+    resultado["fecha_vigencia"] = proximo.isoformat()
+    resultado["aumento_fuera_de_contrato"] = proximo > mes_de(contrato.fecha_fin)
+    if resultado["aumento_fuera_de_contrato"]:
+        return resultado
+    if tipo == "ICL":
+        base = sumar_meses(proximo, -contrato.periodicidad_aumento_meses)
+        resultado.update(_calcular_icl_aumento(contrato, base.year, base.month, proximo.year, proximo.month))
+        disponible = not resultado["icl_pendiente"]
+        resultado["icl_calculado"] = disponible and proximo > date.today()
+        resultado["icl_aplicable"] = disponible and proximo <= date.today()
+    else:
+        factor = 1 + contrato.porcentaje_aumento / 100
+        resultado["alquiler_nuevo"] = round(contrato.alquiler_base_actual * factor)
+        resultado["expensa_nueva"] = (
+            round(contrato.expensa_base_actual * factor)
+            if contrato.cobra_expensa and contrato.expensa_base_actual is not None else None
+        )
+        resultado["porcentaje"] = contrato.porcentaje_aumento
+        resultado["icl_pendiente"] = False
+    return resultado

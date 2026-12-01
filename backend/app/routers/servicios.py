@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select
-from app.db import get_session
+from app.db import get_session, iniciar_escritura
 from app.crud import contratos as crud_contratos
 from app.crud import registros as crud_registros
 from app.service.mes_service import (
@@ -9,6 +9,11 @@ from app.service.mes_service import (
     total_efectivo_registro,
     preparar_registro_mes,
     contrato_vigente_para_mes,
+    contrato_preparable,
+    mes_actual,
+    registro_operable,
+    servicio_editable,
+    vista_registro,
 )
 from app.model.models import Contrato, ContratoRead, RegistroMensual
 from typing import Optional
@@ -30,16 +35,20 @@ def listar_pendientes(session: Session = Depends(get_session)):
     resultado = []
 
     for contrato in contratos:
-        if not contrato.cobra_agua and not contrato.cobra_luz:
+        if not (contrato.cobra_agua or contrato.cobra_luz or contrato.periodo_recalculo_efectivo):
             continue
         # No preparar/mostrar meses posteriores al vencimiento del contrato
         # (el mes de fecha_fin sigue siendo válido).
-        if not contrato_vigente_para_mes(contrato, anio, mes):
+        if not contrato_preparable(contrato, mes_actual()) and not contrato.periodo_recalculo_efectivo:
             continue
         # Genera el registro del mes si aún no existe (igual que el Dashboard),
         # así los servicios aparecen apenas se crea el contrato.
-        registro, _ = preparar_registro_mes(session, contrato, anio, mes)
-        if registro.pagado:
+        registro, _ = preparar_registro_mes(session, contrato, anio, mes, omitir_fuera=True)
+        if registro is None or registro.pagado:
+            continue
+        agua_editable = servicio_editable(contrato, registro, "agua")
+        luz_editable = servicio_editable(contrato, registro, "luz")
+        if not (agua_editable or luz_editable):
             continue
         estado = calcular_estado_servicios(contrato, registro)
 
@@ -48,10 +57,12 @@ def listar_pendientes(session: Session = Depends(get_session)):
         inq = session.get(Inquilino, contrato.id_inquilinos)
         resultado.append({
             "contrato": ContratoRead.model_validate(contrato),
-            "registro": registro,
+            "registro": vista_registro(contrato, registro),
             "departamento": dep,
             "inquilino": inq,
             "estado": estado,
+            "agua_editable": agua_editable,
+            "luz_editable": luz_editable,
             "atrasado": False,
         })
 
@@ -78,19 +89,23 @@ def listar_pendientes(session: Session = Depends(get_session)):
             continue
         # Solo contratos activos: los pendientes de contratos cerrados
         # permanecen en DB pero no reaparecen en las vistas operativas.
-        if contrato.estado != 'activo':
+        if contrato.estado != 'activo' or not contrato_vigente_para_mes(contrato, reg_atrasado.anio, reg_atrasado.mes):
             continue
-        if not contrato.cobra_agua and not contrato.cobra_luz:
+        agua_editable = servicio_editable(contrato, reg_atrasado, "agua")
+        luz_editable = servicio_editable(contrato, reg_atrasado, "luz")
+        if not (agua_editable or luz_editable):
             continue
         estado = calcular_estado_servicios(contrato, reg_atrasado)
         dep = session.get(Departamento, contrato.id_departamentos)
         inq = session.get(Inquilino, contrato.id_inquilinos)
         resultado.append({
             "contrato": ContratoRead.model_validate(contrato),
-            "registro": reg_atrasado,
+            "registro": vista_registro(contrato, reg_atrasado),
             "departamento": dep,
             "inquilino": inq,
             "estado": estado,
+            "agua_editable": agua_editable,
+            "luz_editable": luz_editable,
             "atrasado": True,
         })
 
@@ -105,9 +120,8 @@ def guardar_servicios(
     session: Session = Depends(get_session)
 ):
     """Guarda (o edita) agua/luz en el registro mensual y recalcula el total."""
-    registro = session.get(RegistroMensual, id_registro)
-    if not registro:
-        raise HTTPException(status_code=404, detail="Registro no encontrado")
+    iniciar_escritura(session)
+    registro = crud_registros.get_registro_por_id(session, id_registro)
     if registro.pagado:
         raise HTTPException(
             status_code=400,
@@ -115,24 +129,17 @@ def guardar_servicios(
     contrato = session.get(Contrato, registro.id_contratos)
     if not contrato:
         raise HTTPException(status_code=404, detail="Contrato no encontrado")
-    # No se permiten servicios sobre meses posteriores al vencimiento.
-    if not contrato_vigente_para_mes(contrato, registro.anio, registro.mes):
+    if not registro_operable(contrato, registro):
         raise HTTPException(
             status_code=409,
-            detail="No se pueden cargar servicios posteriores a la fecha de "
-                   f"vencimiento ({contrato.fecha_fin.isoformat()}) del contrato")
-
-    from app.crud.registros import RegistroMensualUpdate
-    if agua is not None:
-        registro.agua = agua
-    if luz is not None:
-        registro.luz = luz
-
-    total_calculado = total_efectivo_registro(registro)
-
-    update = RegistroMensualUpdate(
-        agua=registro.agua,
-        luz=registro.luz,
-        total=total_calculado
-    )
-    return crud_registros.update_registro(session, id_registro, update)
+            detail="No se pueden cargar servicios en un registro fuera de vigencia.")
+    for servicio, monto in (("agua", agua), ("luz", luz)):
+        if monto is not None:
+            if not servicio_editable(contrato, registro, servicio):
+                raise HTTPException(status_code=409, detail=f"El registro no cobra {servicio}.")
+            setattr(registro, servicio, monto)
+            setattr(registro, f"cobra_{servicio}", True)
+    registro.total = total_efectivo_registro(registro)
+    session.commit()
+    session.refresh(registro)
+    return registro

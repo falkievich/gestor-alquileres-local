@@ -28,6 +28,7 @@ def historial_de(session, id_contratos, anio, mes):
     return session.exec(
         select(HistorialAumento).where(
             HistorialAumento.id_contratos == id_contratos,
+            HistorialAumento.estado != "ANULADO",
             HistorialAumento.anio == anio,
             HistorialAumento.mes == mes,
         )
@@ -190,14 +191,18 @@ check("idempotencia: no duplica historiales", total_h_despues == total_h_antes,
 check("idempotencia: contrato estable", c1.alquiler_base_actual == 110000)
 check("idempotencia: una sola llamada BCRA", calls["n"] == 1, f"calls={calls['n']}")
 
-# ── 11) Configuración modificada NO cambia propuesta PENDIENTE ─────
+# ── 11) El porcentaje corregido reemplaza la propuesta PENDIENTE ───
 r = client.put(f"/contratos/{id_c1}", json={"porcentaje_aumento": 15.0})
 check("editar % C1", r.status_code == 200)
 with Session(engine) as s:
     h1b = historial_de(s, id_c1, ANIO, MES)
-    check("propuesta congelada (monto)", h1b.alquiler_propuesto == 110000, str(h1b.alquiler_propuesto))
-    check("propuesta congelada (%)", round(h1b.porcentaje_alquiler_propuesto, 6) == 10.0)
-    check("contrato no recalculado", s.get(Contrato, id_c1).alquiler_base_actual == 110000)
+    check("propuesta vigente corregida", h1b.alquiler_propuesto == 115000, str(h1b.alquiler_propuesto))
+    check("propuesta vigente al 15 %", h1b.porcentaje_alquiler_propuesto == 15.0)
+    check("contrato recalculado", s.get(Contrato, id_c1).alquiler_base_actual == 115000)
+    anterior = s.exec(select(HistorialAumento).where(
+        HistorialAumento.id_contratos == id_c1, HistorialAumento.estado == "ANULADO"
+    )).one()
+    check("propuesta anterior preservada", anterior.alquiler_propuesto == 110000)
 
 # ── 6) fecha_fin: posterior al vencimiento NO se aplica ────────────
 ANIO_F, MES_F = sumar_meses(ANIO, MES, 2)  # MES+2, posterior a fecha_fin (MES+1)
@@ -272,8 +277,8 @@ check("historial incluye C1", fila_c1 is not None)
 if fila_c1:
     check("historial anterior desde tabla (sin N/D)", fila_c1["historial"]["alquiler_anterior"] == 100000,
           f"={fila_c1['historial']['alquiler_anterior']}")
-    check("historial aplicado", fila_c1["historial"]["alquiler_aplicado"] == 110000)
-    check("historial diferencia", fila_c1["diferencia_aplicada"] == 10000)
+    check("historial aplicado", fila_c1["historial"]["alquiler_aplicado"] == 115000)
+    check("historial diferencia", fila_c1["diferencia_aplicada"] == 15000)
     check("historial estado en payload", fila_c1["historial"]["estado"] == "PENDIENTE")
     check("historial dep/inquilino presentes", fila_c1["inquilino"]["nombre_apellido"] == "TEST P1")
 fila_c4 = next((i for i in r.json() if i["historial"]["id_contratos"] == id_c4), None)

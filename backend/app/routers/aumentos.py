@@ -9,7 +9,7 @@ from app.model.models import (
     HistorialAumentoUpdate,
 )
 from app.service.mes_service import (
-    calcular_proximo_aumento, get_mes_actual, modificar_aumento_pendiente,
+    calcular_proximo_aumento, contrato_vigente_para_mes, modificar_aumento_pendiente,
 )
 from datetime import date
 
@@ -90,6 +90,8 @@ def historial_aumentos(
         atrasado = (h.anio, h.mes) < (hoy.year, hoy.month)
         se_puede_modificar = (
             h.estado == "PENDIENTE"
+            and not contrato.periodo_recalculo_debido
+            and contrato_vigente_para_mes(contrato, h.anio, h.mes)
             and not crud_historial.existe_posterior(
                 session, h.id_contratos, h.anio, h.mes)
         )

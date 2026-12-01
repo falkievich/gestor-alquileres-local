@@ -125,6 +125,9 @@ function PendientesConsolidar({
                       <TrendingUp size={14} className="text-yellow-600" />
                       {MESES[h.mes - 1]} {h.anio}
                     </div>
+                    {h.periodo_debido && h.periodo_debido.slice(0, 7) !== `${h.anio}-${String(h.mes).padStart(2, '0')}` && (
+                      <div className="text-xs text-gray-500">Período contractual: {h.periodo_debido.slice(0, 7)}</div>
+                    )}
                     <div className="text-xs text-yellow-700 mt-1 flex items-center gap-1 justify-end">
                       <Clock size={11} /> Pendiente de consolidar
                     </div>
@@ -807,6 +810,7 @@ function HistorialAumentos({
                         {/* Auditoría */}
                         <div className="text-xs text-gray-500 border-t border-gray-200 pt-2">
                           Estado: <span className="font-semibold">{h.estado}</span>
+                          {h.periodo_debido && <> · Período contractual: {h.periodo_debido.slice(0, 7)}</>}
                           {h.estado === 'CONSOLIDADO' && h.fecha_consolidacion && (
                             <> · Consolidado al cobrar: <span className="font-semibold">{new Date(h.fecha_consolidacion).toLocaleString('es-AR', { hour12: false })}</span></>
                           )}
@@ -920,11 +924,18 @@ export default function Aumentos() {
     if (!modalModificar) return
     if (!validarModal(modalModificar)) return
     const h = modalModificar.item.historial
-    const body: Record<string, number> = {
-      alquiler_aplicado: Number(modalModificar.alquiler),
+    const body: Record<string, number> = {}
+    const alquiler = Number(modalModificar.alquiler)
+    const expensa = Number(modalModificar.expensa)
+    if (alquiler !== h.alquiler_aplicado) {
+      body.alquiler_aplicado = alquiler
     }
-    if (h.expensa_anterior != null) {
-      body.expensa_aplicada = Number(modalModificar.expensa)
+    if (h.expensa_anterior != null && expensa !== h.expensa_aplicada) {
+      body.expensa_aplicada = expensa
+    }
+    if (Object.keys(body).length === 0) {
+      setModalModificar(null)
+      return
     }
     setGuardando(true)
     try {

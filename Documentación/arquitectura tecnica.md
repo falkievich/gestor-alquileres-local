@@ -56,7 +56,7 @@ backend/
 │   ├── db.py              # engine SQLite, rutas, create_db_and_tables + migraciones aditivas
 │   ├── model/models.py    # tablas SQLModel + schemas Pydantic (Create/Update/Read)
 │   ├── crud/              # acceso a datos por entidad (contratos, registros, historial_aumentos, ...)
-│   ├── service/mes_service.py  # motor de negocio: registros mensuales, aumentos, ICL, vigencia
+│   ├── service/           # preparación mensual, aumentos y sincronización contractual
 │   └── routers/           # endpoints por área
 └── test/                  # smoke tests (scripts Python de verificación)
 
@@ -76,8 +76,8 @@ Responsabilidades:
 
 - **routers/** — endpoints HTTP, validaciones de entrada, códigos de error.
   La lógica de negocio pesada vive en `service/mes_service.py` (aumentos, ICL,
-  registros, vigencia) y en `crud/contratos.py` (sincronización al editar y
-  cierre).
+  registros, vigencia) y en `service/contrato_service.py` (sincronización
+  al editar). El cierre sigue en `crud/contratos.py`.
 - **crud/** — persistencia con SQLModel; usan `model_dump(exclude_unset=True)`
   para updates parciales.
 - **model/models.py** — cada tabla define además sus schemas `*Create`,
@@ -97,197 +97,91 @@ Responsabilidades:
 
 ## Flujo mensual de registros
 
-### Mes actual
+Dashboard y Servicios llaman a `preparar_registro_mes()` para el período
+actual. El servicio verifica el inicio, el vencimiento y el estado del
+contrato. El mes de vencimiento sigue incluido. Si hay un aumento aplicable,
+crea el evento o actualiza el registro existente antes de confirmar la
+transacción. Puede retomar un reemplazo ICL del período original aunque haya
+cambiado el mes.
 
-- `get_mes_actual()` devuelve `(hoy.year, hoy.month)` usando la fecha del
-  sistema (sin zona horaria especial).
+`total_efectivo_registro()` calcula el total sobre los importes efectivos.
+Los overrides son valores absolutos y tienen prioridad sobre el calculado.
+Los conceptos desactivados quedan fuera del total aunque sus importes se
+conserven. Para pagados, las vistas usan el total persistido y los importes
+del propio registro. Una bandera histórica desconocida no se completa a
+partir del contrato actual. La presencia de un monto, incluido cero,
+permite mostrar ese concepto.
 
-### Creación lazy de registros mensuales
+Los atrasados de contratos activos y dentro de vigencia se listan con
+`atrasado: true`. Consultarlos no crea meses anteriores. Los endpoints de
+cobro, ajustes y Servicios validan la vigencia del registro antes de
+escribir. Los registros mensuales pagados quedan protegidos.
 
-- No hay cron ni generación masiva: el registro de un (contrato, año, mes) se
-  crea la **primera vez que se pide ese mes**, en `GET /dashboard/mes-actual`
-  o `GET /servicios/pendientes`, ambos vía `preparar_registro_mes()`.
-- `get_or_create_registro()` congela al crear: `alquiler_calculado =
-  contrato.alquiler_base_actual`, `expensa_calculada = expensa_base_actual`
-  (si cobra expensa), `impuesto = contrato.impuesto_fijo` y `total` con agua y
-  luz vacía. Queda histórico a partir de ese momento.
-- **Prevención de duplicados:** check-then-create con consulta por
-  (id_contratos, anio, mes). La app es mono-usuario local.
+### Sincronización de una edición
 
-### Congelamiento y recálculo del total
+`crud/contratos.py` delega en `service/contrato_service.py`. El servicio
+compara campos efectivos y reúne los registros y aumentos del contrato.
+Sincroniza los campos afectados y el total sin alterar ajustes absolutos
+ni notas. Una corrección exclusiva de base conserva los importes atrasados
+y puede recalcular el pendiente del mes actual con su factor vigente.
 
-- `total` es **derivado, no fuente de verdad**: se recalcula en cada operación
-  y se persiste si cambió.
-  Fórmula común: `total = alquiler_efectivo + expensa_efectiva + agua + luz +
-  impuesto` (solo sumandos no-None), con `efectivo = override ?? calculado`.
-- `total_efectivo_registro(registro)` (mes_service) es la **única** implementación
-  de esa fórmula: la usan GET `dashboard/mes-actual` (frescos y atrasados),
-  `override`, `servicios/guardar`, la sincronización por edición de contrato y
-  las dos funciones de aumentos. Es pura: no persiste nada.
+`PUT /contratos/{id}` acepta estos campos adicionales.
 
-### Overrides
+| Campo | Uso |
+| --- | --- |
+| `reconciliar_pendiente` | Evalúa el pendiente con la configuración guardada, incluso si el resto del cuerpo está vacío. |
+| `referencia_previa` | Informa una referencia comprobada en formato `AAAA-MM-DD`, `AAAA-MM` o `inicio` si faltan datos anteriores. |
+| `confirmacion_reemplazo` | Devuelve el token del conflicto cuando se confirma reemplazar un importe aplicado manualmente. |
 
-- `alquiler_override` / `expensa_override` son **valores absolutos**; el
-  frontend trabaja con deltas (en la UI se edita el delta; en DB queda el
-  absoluto: `override = calculado + delta` en el masivo), y al abrir el modal
-  se reconstruye el delta (`override - calculado`).
-- `RegistroMensualUpdate` usa `exclude_unset=True`; el endpoint `override`
-  toma los valores por **query params** (pueden ser `None` → limpia el
-  override). "Restaurar" envía vacío y limpia los tres campos.
-- Los overrides **nunca se tocan** al modificar un aumento; ni al recalcular
-  por edición de contrato.
+La respuesta de éxito conserva el esquema de contrato. Si falta la
+referencia o la corrección desplaza un importe manual, el `409` incluye
+un código para presentar el paso correspondiente en el editor. Cambiar la
+configuración o el evento invalida una confirmación incompatible.
 
-### Recalculación al editar contrato
-
-`crud/contratos.py → update_contrato` hace, en este orden:
-
-1. Compara el payload contra el contrato para saber si cambiaron realmente
-   `alquiler_base_actual` y/o `expensa_base_actual` (no alcanza con que vengan
-   en el body: el frontend los manda siempre).
-2. Aplica los campos y commitea.
-3. Si cambió algún monto, `rebasar_aumento_pendiente` (mes_service) re-calcula
-   el aumento PENDIENTE del contrato — ver abajo.
-4. `_sincronizar_registros_mensuales` propaga el `*_base_actual` final y el
-   `impuesto_fijo` a los registros **no pagados, sin override, del mes actual
-   (o mes de inicio) hasta el mes de fecha_fin**. Meses pagados nunca se
-   modifican. Además limpia (`None`) `expensa_calculada` + `expensa_override`,
-   `agua` y `luz` de esos registros cuando el contrato dejó de cobrar el
-   concepto: es el único caso en que se toca un override, porque si no el
-   `total` seguiría sumando un monto que la UI ya no muestra.
-
-`ContratoUpdate` usa `exclude_unset=True`, así que un campo ausente del JSON no
-se toca. Para poder **vaciar** los opcionales, el frontend manda `null`
-explícito en `impuesto_fijo`, `expensa_base_actual` y `fecha_ultimo_aumento`
-(`undefined` se omite al serializar y el valor viejo nunca se borraría).
-`alquiler_base_inicial` / `expensa_base_inicial` se omiten a propósito: son
-históricos y se conservan.
-
-### `rebasar_aumento_pendiente`
-
-Resuelve la corrección de un monto mal cargado: el aumento ya aplicado dejó el
-contrato con el monto aumentado, así que el monto que el usuario carga al editar
-se interpreta como el **anterior** al aumento.
-
-- Toma el PENDIENTE más reciente (`crud_historial.get_ultimo_pendiente`) y
-  aborta si su período es **anterior al mes en curso** (los meses pasados
-  quedan congelados) o si su registro mensual no existe o ya está pagado.
-- Re-basa **solo el concepto editado**: `*_anterior = *_base_actual` nuevo,
-  `*_propuesto = anterior × factor`, `*_aplicado = *_propuesto`. El factor sale
-  del porcentaje **congelado** del evento (`1 + porcentaje_*_propuesto / 100`),
-  no de la configuración actual del contrato, así un cambio de 10 % → 15 % no
-  retoca la propuesta ya generada (vale igual para ICL: el porcentaje congelado
-  deriva del `coeficiente_icl`).
-- Sincroniza en un único commit historial + contrato (`*_base_actual` =
-  propuesto) + registro del período (`*_calculado`, `porcentaje_aumento_usado`
-  y `total`), preservando los overrides.
-- Un aumento CONSOLIDADO nunca entra: al cobrar el mes deja de ser PENDIENTE.
-
-### Dashboard y Servicios comparten lógica
-
-- Ambos llaman a `preparar_registro_mes`, que a su vez ejecuta
-  `aplicar_aumento_si_corresponde` (aumento automático antes de congelar el
-  registro) y a `get_or_create_registro`.
-- `calcular_estado_servicios()` comparte: `"Pendiente"` si falta agua o luz
-  para un contrato que los cobra, `"OK"` si no.
-
-### Cobros atrasados
-
-- El listado del mes también recupera, en una segunda consulta, los registros
-  `pagado == False` con `(anio < actual) OR (anio == actual AND mes < actual)`,
-  orden ascendente (antiguo → reciente).
-- Solo lectura: **no crea ni prepara nada**, y el total se calcula en la
-  respuesta sin escribir DB.
-- Solo contratos **activos** reaparecen (los pendientes de contratos
-  finalizados quedan en DB pero fuera de las vistas operativas).
-- Cada item se marca con `atrasado: True`; los registros "frescos" van con
-  `atrasado: False`.
-
----
-
-## Vigencia y protecciones de fecha_fin
-
-- `contrato_vigente_para_mes(contrato, anio, mes)`: `True` mientras
-  `(anio, mes) <= (fecha_fin.year, fecha_fin.month)` — el **mes de vencimiento
-  sigue siendo válido**; los meses posteriores no.
-- Está aplicada en: preparación de registros (409 si no vigente), cobrar
-  (`marcar_pagado`, 409), override (409) y servicios/guardar (409). El
-  Dashboard además omite contratos con `fecha_inicio > hoy` y los no vigentes
-  para el mes actual.
-- El cierre manual (`estado='finalizado'`) es independiente de la fecha: un
-  contrato cerrado no genera registros aunque la fecha sea futura, y un
-  contrato vencido no cerrado sigue operativo dentro del mes de vencimiento.
-
----
+La reversión toma los importes anteriores del evento y verifica cuáles
+registros dependen de ellos. Un evento nuevo conserva una instantánea de la
+referencia previa y enlaza sus importes por concepto. Una fila anterior a
+la migración requiere evidencia suficiente. La igualdad de montos en un
+mes posterior no basta para atribuirle el origen. Un cobro dependiente
+confirmado, un evento posterior vigente o una procedencia ambigua impiden
+la reversión. Un registro que queda fuera de vigencia permanece guardado.
 
 ## Aumentos
 
-### ¿Corresponde aumento?
+### Calendario y aplicación
 
-- Técnicamente `corresponde_aumento(contrato, anio, mes)` (con las guardas
-  funcionales descritas en la especificación):
-  1. `SIN_AUMENTO` o `periodicidad_aumento_meses == 0` → nunca.
-  2. MANUAL con `porcentaje_aumento == 0` → nunca.
-  3. Base temporal en orden de prioridad: `fecha_ultimo_aumento` (indicada por
-     el usuario para contratos en curso)
-     → `ultimo_aumento_anio/mes` (último aumento aplicado por el sistema)
-     → `fecha_inicio` del contrato.
-  4. Guarda: `(anio, mes) > (fecha_fin.year, fecha_fin.month)` → nunca
-     (mes de vencimiento permitido).
-  5. Idempotencia: si ya existe `historial_aumentos` para (contrato, anio,
-     mes), la propuesta congelada no se recalcula ni duplica.
+`proximo_periodo()` comparte el calendario entre generación y proyección.
+Parte del período contractual del último evento, de una referencia
+anterior verificable o del inicio. Las fechas del evento efectivo se
+conservan por separado. La generación permite como máximo un vencimiento
+atrasado por mes en curso. Para el siguiente ciclo avanza por la secuencia
+contractual hasta el primer vencimiento posterior al mes procesado.
+`SIN_AUMENTO`, periodicidad cero y `MANUAL` con porcentaje cero no generan
+eventos automáticos.
 
-### Aplicación del aumento
+Al preparar el mes, el servicio guarda una propuesta vigente, actualiza
+las bases y modifica o crea el registro mensual. Un registro ya pagado
+impide aplicar un aumento en ese período. Las filas `ANULADO` preservan el
+estado de auditoría del evento retirado y quedan fuera de las consultas
+operativas, también al buscar un aumento posterior o un evento para pagar.
 
-- `aplicar_aumento_si_corresponde`: factor según tipo (MANUAL: `1 + %/100`;
-  ICL: coeficiente BCRA), calcula la propuesta congelada
-  (`*_propuesto` + porcentajes) y crea `HistorialAumento` estado
-  **PENDIENTE** con `*_aplicado == *_propuesto`.
-- **Validación anti-negativa:** si la propuesta < monto anterior → no aplica
-  (bloquea ICL negativos). En alquiler y expensa.
-- **Mutación del contrato en la misma transacción:**
-  - `alquiler_base_actual = propuesto`
-  - `expensa_base_actual = expensa propuesta` (si corresponde)
-  - `ultimo_aumento_anio/mes = período`
-  - `fecha_ultimo_aumento = 1er día del período de vigencia`
-  (evita re-aplicación al reabrir el Dashboard dentro del mes de vigencia.)
-- El registro mensual recibe el `porcentaje_aumento_usado`:
-  `preparar_registro_mes` guarda el porcentaje legacy solo si el registro aún
-  no tenía ninguno (idempotente).
+El `PATCH` de un pendiente conserva la propuesta y cambia el importe
+aplicado. Actualiza solo los conceptos editados y los registros posteriores
+abiertos que derivan del evento. Para datos anteriores a la migración, la
+edición directa del aumento conserva la compatibilidad con registros
+posteriores cuyo calculado todavía coincide con el aplicado previo.
+El pago de su registro consolida el evento mediante el mismo commit que
+marca el registro pagado.
 
-### Modificación de un PENDIENTE (`modificar_aumento_pendiente`)
+### Transacciones
 
-Validaciones en orden:
-1. 404 aumento inexistente.
-2. 409 CONSOLIDADO (inmutable).
-3. 409 si `existe_posterior()` → ya hay un aumento posterior del contrato
-   (protege la continuidad histórica).
-4. 400 sin montos, 400 `aplicado < anterior` (alquiler o expensa).
-5. 409 si el registro mensual del período no existe, o 409 si ya está pagado.
-6. 400 editar expensa de un aumento sin expensa.
-
-Sincronización (commit único):
-1. `historial_aumentos`: `*_aplicado` + porcentajes aplicados recalculados =
-   `((aplicado - anterior) / anterior) * 100` + `fecha_actualizacion`.
-2. `contratos`: `*_base_actual = *_aplicado` (el próximo aumento parte del
-   aplicado, no del propuesto). No se tocan `*_base_inicial` ni fechas.
-3. `registros_mensuales`: sobreescrita `alquiler_calculado` /
-   `expensa_calculada` y `porcentaje_aumento_usado` del registro del período,
-   recalcula `total` común. **Los overrides no se tocan.**
-4. `registros_mensuales` posteriores al período y **no pagados** (atrasados
-   intermedios y mes en curso): se generaron con el monto que tenía el
-   contrato (el propuesto original), así que heredan `alquiler_calculado` /
-   `expensa_calculada` aplicados y recalculan `total`. Como `existe_posterior()`
-   ya garantizó que no hay aumentos posteriores, todos derivan de este. Los
-   pagados quedan como histórico y los overrides se preservan.
-
-### Consolidación
-
-- `POST /dashboard/registros/{id}/pagado` → `consolidar_pendiente()`: si hay
-  PENDIENTE para ese (contrato, anio, mes), setea `estado = CONSOLIDADO` +
-  `fecha_consolidacion`. Sin PENDIENTE no hay error (idempotente).
-- Callback desde la UI: el pago del mes cierra la vida del aumento.
-
----
+SQLite usa `BEGIN IMMEDIATE` para serializar la lectura y escritura de
+dependencias. La edición, la preparación mensual y el pago tienen un
+commit por operación. Si se necesita ICL, se libera el bloqueo antes de
+consultar el BCRA y se vuelve a planificar bajo bloqueo usando el tramo
+solicitado. Una espera ICL que nace de una corrección persiste el período
+debido y, si se debe reemplazar un cobro en su mismo mes, el período
+efectivo. Dashboard comunica los cobros bloqueados por esa espera.
 
 ## ICL técnico
 
@@ -298,8 +192,9 @@ Sincronización (commit único):
   `results[0].detalle[]` con items `{fecha, valor}`.
 - `_calcular_icl_aumento(contrato, base_anio, base_mes, proximo_anio,
   proximo_mes)`:
-  - período: `desde` = 1° día del mes base (base del último aumento);
-    `hasta` = último día del mes anterior al mes de vigencia.
+  - El tramo empieza el primer día del mes que se obtiene al restar la
+    periodicidad al período debido. Termina el último día del mes anterior
+    a ese vencimiento.
   - **condiciones de `icl_pendiente`:** error de API; `fecha_hasta` posterior
     a la fecha del sistema; falta el valor publicado para `fecha_hasta`; o
     falta el inicial (con fallback: si no existe valor en la fecha exacta, se
@@ -315,8 +210,8 @@ Sincronización (commit único):
   `icl_inicial`, `icl_final`, `coeficiente_icl`, `fecha_icl_inicial`,
   `fecha_icl_final`. MANUAL deja esos campos NULL; expensa NULL si no cobra.
 - Errores: cualquier problema (status != 200, JSON vacío, excepción) se
-  transforma en "pendiente" con mensaje; el contrato y los registros quedan
-  sin cambios.
+  transforma en "pendiente" con mensaje. Si proviene de una corrección,
+  el registro queda bloqueado hasta completar el reemplazo.
 
 ---
 
@@ -326,10 +221,11 @@ Sincronización (commit único):
   - `GET /dashboard/mes-actual` — cobros del mes + atrasados (flag `atrasado`).
   - `GET /dashboard/historial-pagos?anio&mes&id_inquilinos` — pagados,
     orden descendente (más nuevo primero).
-  - `POST /dashboard/registros/{id}/pagado` — cobro (400 servicios pendientes,
-    409 fuera de vigencia) + consolidación.
-  - `POST /dashboard/registros/{id}/override` — ajuste individual (409 fuera
-    de vigencia).
+  - `POST /dashboard/registros/{id}/pagado` confirma el cobro y consolida el
+    aumento. Devuelve 400 por servicios requeridos sin cargar y 409 por
+    vigencia o recálculo ICL pendiente.
+  - `POST /dashboard/registros/{id}/override` ajusta un registro abierto y
+    vigente.
 - Servicios:
   - `GET /servicios/pendientes` — contratos activos con agua/luz, mes actual
     + atrasados.
@@ -352,33 +248,32 @@ Sincronización (commit único):
   calcula el encabezado del mes con los registros "frescos".
 - Aumentos: `GET /aumentos/historial` calcula por fila
   `atrasado = (anio, mes) < hoy` y
-  `se_puede_modificar = PENDIENTE && !existe_posterior(...)`.
+  `se_puede_modificar` requiere vigencia y que no haya otro aumento activo
+  posterior ni un reemplazo ICL por resolver.
 - Acciones por fila usan dos ids distintos por diseño:
   - `id_registros_mensuales` para operaciones de cobro/override/servicios
     (la fila es un registro mensual);
   - `id_historial_aumentos` para modificar un aumento PENDIENTE
     (la fila es un evento del historial).
-- El frontend determina "cobrable" con `estado_servicios === 'OK'` +
-  `pagado == False`; la selección masiva (`visiblesCobrables`) excluye
-  atrasados por construcción.
+- El frontend ofrece el pago cuando el registro sigue abierto, los
+  servicios están listos y el campo `cobro_bloqueado_icl` es falso. La
+  selección masiva de ajustes excluye los atrasados.
 
 ---
 
 ## Integridad, migraciones y compatibilidad
 
-- `create_db_and_tables()`: `SQLModel.metadata.create_all` para bases nuevas.
-- `_migrar_columnas_contratos()`: migración aditiva en el startup con
-  `PRAGMA table_info` + `ALTER TABLE ADD COLUMN` para
-  `alquiler_base_inicial`, `expensa_base_inicial`, `impuesto_fijo`
-  (contratos) e `impuesto` (registros_mensuales), solo si faltan. Sin pérdida
-  de datos.
-- Campos **legacy** mantenidos por compatibilidad:
-  - `contratos.ultimo_aumento_anio/mes` (conviven con `fecha_ultimo_aumento`)
-  - `registros_mensuales.porcentaje_aumento_usado` (se sigue escribiendo en
-    cada aumento, pero el historial es la fuente de verdad)
-- Constraints nominales en `historial_aumentos`:
-  `uq_historial_contrato_periodo` (UNIQUE contrato+anio+mes) y
-  `ck_historial_mes_rango` (CHECK mes 1–12).
-- SQLite por defecto **no enforcea FKs**; la integridad referencial real la
-  aplican las capas de servicio (checks de negocio y el orden de operación).
-- CORS: `localhost:5173`, `localhost:3000`, `127.0.0.1:8000`.
+- El arranque crea o migra las tablas dentro de una transacción SQLite.
+  Las columnas nuevas son aditivas y no se rellenan datos históricos por
+  aproximación.
+- En bases con el `UNIQUE` global de `historial_aumentos`, la migración
+  reconstruye la tabla, verifica la copia de los datos y conserva sus IDs.
+  Instala un índice único parcial por contrato y período para
+  `PENDIENTE` y `CONSOLIDADO`, junto con el `CHECK` de mes.
+- La unicidad mensual cuenta con un índice por contrato y período. Si se
+  detectan duplicados heredados, se conservan las filas, se informa el
+  conflicto y la capa de servicio protege las operaciones afectadas.
+- `ultimo_aumento_anio/mes` y `porcentaje_aumento_usado` se mantienen por
+  compatibilidad. El historial vigente identifica la propuesta y su estado.
+- SQLite usa las claves foráneas declaradas como referencias del modelo.
+  Las rutas verifican las dependencias que se modifican.

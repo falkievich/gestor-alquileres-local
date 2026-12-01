@@ -1,7 +1,7 @@
 from typing import Optional
 from datetime import date, datetime
 from sqlmodel import SQLModel, Field
-from sqlalchemy import UniqueConstraint, CheckConstraint
+from sqlalchemy import CheckConstraint, Index, JSON, Column, text
 
 
 class Departamento(SQLModel, table=True):
@@ -81,6 +81,13 @@ class Contrato(SQLModel, table=True):
     ultimo_aumento_anio: Optional[int] = None
     ultimo_aumento_mes: Optional[int] = None
     fecha_ultimo_aumento: Optional[date] = Field(default=None, nullable=True)
+    periodo_base_recuperado: Optional[date] = None
+    periodo_ultimo_aumento_debido: Optional[date] = None
+    periodo_calendario_procesado: Optional[date] = None
+    periodo_recalculo_debido: Optional[date] = None
+    periodo_recalculo_efectivo: Optional[date] = None
+    origen_alquiler_id: Optional[int] = None
+    origen_expensa_id: Optional[int] = None
     cobra_expensa: bool = Field(default=False)
     cobra_agua: bool = Field(default=False)
     cobra_luz: bool = Field(default=False)
@@ -124,6 +131,9 @@ class ContratoUpdate(SQLModel):
     impuesto_fijo: Optional[int] = None
     tipo_aumento: Optional[str] = None
     fecha_ultimo_aumento: Optional[date] = None
+    reconciliar_pendiente: bool = False
+    referencia_previa: Optional[str] = None
+    confirmacion_reemplazo: Optional[str] = None
 
 
 class ContratoRead(SQLModel):
@@ -143,6 +153,7 @@ class ContratoRead(SQLModel):
     ultimo_aumento_anio: Optional[int] = None
     ultimo_aumento_mes: Optional[int] = None
     fecha_ultimo_aumento: Optional[date] = None
+    periodo_base_recuperado: Optional[date] = None
     cobra_expensa: bool
     cobra_agua: bool
     cobra_luz: bool
@@ -153,6 +164,9 @@ class ContratoRead(SQLModel):
 
 class RegistroMensual(SQLModel, table=True):
     __tablename__ = "registros_mensuales"
+    __table_args__ = (
+        Index("uq_registro_contrato_periodo", "id_contratos", "anio", "mes", unique=True),
+    )
 
     id_registros_mensuales: Optional[int] = Field(
         default=None, primary_key=True)
@@ -167,6 +181,11 @@ class RegistroMensual(SQLModel, table=True):
     agua: Optional[int] = None
     luz: Optional[int] = None
     impuesto: Optional[int] = Field(default=None, nullable=True)
+    cobra_expensa: Optional[bool] = None
+    cobra_agua: Optional[bool] = None
+    cobra_luz: Optional[bool] = None
+    origen_alquiler_id: Optional[int] = None
+    origen_expensa_id: Optional[int] = None
     pagado: bool = Field(default=False)
     total: int
     porcentaje_aumento_usado: Optional[float] = Field(
@@ -179,17 +198,18 @@ class HistorialAumento(SQLModel, table=True):
     Estado del evento de aumento:
       - PENDIENTE: generado por el sistema, el mes todavía no fue cobrado.
       - CONSOLIDADO: el mes fue cobrado; el aumento queda inmutable.
+      - ANULADO: propuesta retirada, conservada para auditoría.
 
     Semántica de montos:
       - *_anterior: monto vigente antes del aumento.
       - *_propuesto: monto calculado originalmente por el sistema (congelado).
-      - *_aplicado: monto final a cobrar; en esta etapa siempre == propuesto.
+      - *_aplicado: monto final a cobrar, inicialmente igual a la propuesta.
     """
     __tablename__ = "historial_aumentos"
     __table_args__ = (
-        UniqueConstraint(
-            "id_contratos", "anio", "mes",
-            name="uq_historial_contrato_periodo"),
+        Index(
+            "uq_historial_contrato_periodo_vigente", "id_contratos", "anio", "mes",
+            unique=True, sqlite_where=text("estado IN ('PENDIENTE', 'CONSOLIDADO')")),
         CheckConstraint("mes >= 1 AND mes <= 12", name="ck_historial_mes_rango"),
     )
 
@@ -199,6 +219,8 @@ class HistorialAumento(SQLModel, table=True):
     mes: int
     estado: str = Field(default="PENDIENTE", max_length=20)
     tipo_aumento: str = Field(max_length=20)
+    periodo_debido: Optional[date] = None
+    referencia_previa: Optional[dict] = Field(default=None, sa_column=Column(JSON))
 
     # Alquiler
     alquiler_anterior: int
@@ -213,6 +235,8 @@ class HistorialAumento(SQLModel, table=True):
     expensa_aplicada: Optional[int] = None
     porcentaje_expensa_propuesto: Optional[float] = None
     porcentaje_expensa_aplicado: Optional[float] = None
+    ajuste_manual_alquiler: Optional[bool] = None
+    ajuste_manual_expensa: Optional[bool] = None
 
     # Datos ICL (NULL cuando el aumento es MANUAL)
     coeficiente_icl: Optional[float] = None
@@ -225,6 +249,8 @@ class HistorialAumento(SQLModel, table=True):
     fecha_creacion: datetime = Field(default_factory=datetime.now)
     fecha_actualizacion: datetime = Field(default_factory=datetime.now)
     fecha_consolidacion: Optional[datetime] = None
+    fecha_anulacion: Optional[datetime] = None
+    motivo_anulacion: Optional[str] = None
 
 
 class HistorialAumentoRead(SQLModel):
@@ -234,6 +260,7 @@ class HistorialAumentoRead(SQLModel):
     mes: int
     estado: str
     tipo_aumento: str
+    periodo_debido: Optional[date] = None
     alquiler_anterior: int
     alquiler_propuesto: int
     alquiler_aplicado: int
@@ -303,6 +330,9 @@ class RegistroMensualRead(SQLModel):
     agua: Optional[int] = None
     luz: Optional[int] = None
     impuesto: Optional[int] = None
+    cobra_expensa: Optional[bool] = None
+    cobra_agua: Optional[bool] = None
+    cobra_luz: Optional[bool] = None
     pagado: bool = False
     total: int
     porcentaje_aumento_usado: Optional[float] = None

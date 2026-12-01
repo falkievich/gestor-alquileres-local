@@ -137,7 +137,7 @@ check("expensa re-basada 50.000 -> 55.000",
 check("alquiler sin cambios", (h.alquiler_aplicado, c.alquiler_base_actual) == (220000, 220000))
 check("total recalculado", reg.total == 275000, f"({reg.total})")
 
-print("\n--- 4) Dejar de cobrar expensa/agua/luz limpia el registro ---")
+print("\n--- 4) Dejar de cobrar expensa/agua/luz excluye las cargas del total ---")
 id_c2 = crear_contrato("T82", cobra_expensa=True, expensa_base_actual=30000,
                        cobra_agua=True, cobra_luz=True, impuesto_fijo=5000)
 assert client.get("/dashboard/mes-actual").status_code == 200
@@ -150,8 +150,8 @@ check("total inicial con todos los conceptos",
 
 editar(id_c2, cobra_expensa=False, cobra_agua=False, cobra_luz=False, impuesto_fijo=None)
 _, reg, _ = leer(id_c2)
-check("expensa, agua, luz e impuesto quedaron limpios",
-      (reg.expensa_calculada, reg.agua, reg.luz, reg.impuesto) == (None, None, None, None),
+check("las cargas se preservan y se vacía el impuesto",
+      (reg.expensa_calculada, reg.agua, reg.luz, reg.impuesto) == (33000, 7000, 8000, None),
       f"({reg.expensa_calculada}, {reg.agua}, {reg.luz}, {reg.impuesto})")
 check("el total ya no suma conceptos que el contrato no cobra",
       reg.total == 110000, f"({reg.total})")

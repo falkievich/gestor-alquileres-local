@@ -17,6 +17,8 @@ interface ServicioRow {
   inquilino: DashboardItem['inquilino']
   estado?: 'Pendiente' | 'OK'
   atrasado?: boolean
+  agua_editable: boolean
+  luz_editable: boolean
 }
 
 export default function Servicios() {
@@ -128,7 +130,7 @@ export default function Servicios() {
                     </td>
                     <td className="px-4 py-3 text-gray-700">{item.inquilino?.nombre_apellido}</td>
                     <td className="px-4 py-3 text-left">
-                      {item.contrato.cobra_agua ? (
+                      {item.agua_editable ? (
                         <input
                           type="number"
                           className="w-28 border rounded-lg px-3 py-1.5 text-sm text-left"
@@ -144,7 +146,7 @@ export default function Servicios() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-left">
-                      {item.contrato.cobra_luz ? (
+                      {item.luz_editable ? (
                         <input
                           type="number"
                           className="w-28 border rounded-lg px-3 py-1.5 text-sm text-left"
@@ -166,7 +168,7 @@ export default function Servicios() {
                     </td>
                     <td className="px-4 py-3 text-center">
                       <button
-                        onClick={() => guardarFila(idReg, item.contrato.cobra_agua, item.contrato.cobra_luz, cargado)}
+                        onClick={() => guardarFila(idReg, item.agua_editable, item.luz_editable, cargado)}
                         disabled={saving === idReg}
                         className="flex items-center gap-1 px-3 py-1.5 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-60 mx-auto"
                       >

@@ -14,6 +14,14 @@ function formatDepto(piso: string | undefined, codigo: string | undefined) {
 
 type Modal = 'crear' | 'editar' | 'ver' | null
 
+interface ConflictoEdicion {
+  codigo: 'REFERENCIA_PREVIA_REQUERIDA' | 'CONFIRMAR_REEMPLAZO'
+  mensaje: string
+  periodo: string
+  confirmacion?: string
+  importes?: { alquiler?: number; expensa?: number }
+}
+
 function estadoBadge(contrato: Contrato) {
   const hoy = new Date()
   const fin = new Date(contrato.fecha_fin)
@@ -103,6 +111,10 @@ export default function Contratos() {
   const [contratoACerrar, setContratoACerrar] = useState<Contrato | null>(null)
   const [cerrando, setCerrando] = useState(false)
   const [aumentosPendientes, setAumentosPendientes] = useState<Record<number, HistorialAumentoDetalle>>({})
+  const [reconciliar, setReconciliar] = useState(false)
+  const [conflicto, setConflicto] = useState<ConflictoEdicion | null>(null)
+  const [referenciaPrevia, setReferenciaPrevia] = useState('')
+  const [precisionReferencia, setPrecisionReferencia] = useState<'date' | 'month' | 'inicio'>('date')
   // Tab activa
   type TabContratos = 'activos' | 'finalizados'
   const [tab, setTab] = useState<TabContratos>('activos')
@@ -120,11 +132,8 @@ export default function Contratos() {
     setContratos(cRes.data)
     setDepartamentos(dRes.data)
     setInquilinos(iRes.data)
-    // Aumento pendiente del mes en curso por contrato: al editar el alquiler,
-    // ese monto pasa a ser la nueva base del aumento (lo re-calcula el backend).
     const porContrato: Record<number, HistorialAumentoDetalle> = {}
     for (const item of aRes.data as HistorialAumentoItem[]) {
-      if (item.atrasado || item.se_puede_modificar === false) continue
       const id = item.historial.id_contratos
       if (!porContrato[id]) porContrato[id] = item.historial
     }
@@ -141,6 +150,7 @@ export default function Contratos() {
   useEffect(() => { cargar() }, [])
 
   function abrirCrear() {
+    setConflicto(null)
     setForm(emptyForm)
     setArchivoFile(null)
     setErrorMsg('')
@@ -152,6 +162,10 @@ export default function Contratos() {
   }
 
   async function abrirDetalle(c: Contrato, modo: 'editar' | 'ver') {
+    setConflicto(null)
+    setReconciliar(false)
+    setReferenciaPrevia('')
+    setPrecisionReferencia('date')
     setSelected(c)
     setForm({
       id_departamentos: c.id_departamentos,
@@ -171,7 +185,7 @@ export default function Contratos() {
       tipo_aumento: c.tipo_aumento ?? 'MANUAL',
       fecha_ultimo_aumento: c.fecha_ultimo_aumento,
     })
-    setContratoEnCurso(!!c.fecha_ultimo_aumento)
+    setContratoEnCurso(!!(c.fecha_ultimo_aumento || c.periodo_base_recuperado))
     setArchivoFile(null)
     setErrorMsg('')
     setErrores({})
@@ -199,14 +213,17 @@ export default function Contratos() {
     if (!form.fecha_fin?.trim()) e.fecha_fin = 'Fecha vencimiento es obligatoria.'
     if (!form.tipo_aumento) {
       e.tipo_aumento = 'Tipo de aumento es obligatorio.'
-    } else if (form.tipo_aumento === 'MANUAL' && (!form.porcentaje_aumento || form.porcentaje_aumento <= 0)) {
+    } else if (form.tipo_aumento === 'MANUAL' && (!form.porcentaje_aumento || form.porcentaje_aumento <= 0)
+      && !(modal === 'editar' && selected?.tipo_aumento === 'MANUAL' && selected.porcentaje_aumento === form.porcentaje_aumento)) {
       e.porcentaje_aumento = '% Aumento es obligatorio cuando el tipo es MANUAL.'
     }
     if (form.tipo_aumento !== 'SIN_AUMENTO' &&
-        (!form.periodicidad_aumento_meses || form.periodicidad_aumento_meses <= 0)) {
+        (!form.periodicidad_aumento_meses || form.periodicidad_aumento_meses <= 0) &&
+        !(modal === 'editar' && selected?.tipo_aumento === form.tipo_aumento &&
+          selected?.periodicidad_aumento_meses === form.periodicidad_aumento_meses)) {
       e.periodicidad_aumento_meses = 'Periodicidad aumento (meses) es obligatoria.'
     }
-    if (contratoEnCurso) {
+    if (contratoEnCurso && modal === 'crear') {
       if (form.tipo_aumento !== 'SIN_AUMENTO' && !form.fecha_ultimo_aumento) {
         e.fecha_ultimo_aumento = 'Fecha del último aumento es obligatoria.'
       }
@@ -226,6 +243,9 @@ export default function Contratos() {
       }
     } else {
       if (!form.alquiler_base_actual || form.alquiler_base_actual <= 0) e.alquiler_base_actual = 'Alquiler base es obligatorio.'
+      if (modal === 'editar' && form.cobra_expensa && !selected?.cobra_expensa && form.expensa_base_actual == null) {
+        e.expensa_base_actual = 'Ingresá el importe de la expensa.'
+      }
     }
     return e
   }
@@ -239,7 +259,7 @@ export default function Contratos() {
     })
   }
 
-  async function guardar() {
+  async function guardar(confirmacion?: string) {
     if (saving) return
     setErrorMsg('')
     const e = validar()
@@ -256,15 +276,29 @@ export default function Contratos() {
         contratoId = res.data.id_contratos
         toast('Se guardó el contrato correctamente')
       } else if (modal === 'editar' && selected) {
-        const { id_departamentos, id_inquilinos, ...editData } = form
-        void id_departamentos; void id_inquilinos
-        // Los opcionales vacíos viajan como null explícito: `undefined` se
-        // omite del JSON y el backend (exclude_unset) no los limpiaría nunca.
-        await api.put(`/contratos/${selected.id_contratos}`, {
-          ...editData,
+        const cambios = {
+          fecha_inicio: form.fecha_inicio,
+          fecha_fin: form.fecha_fin,
+          alquiler_base_actual: form.alquiler_base_actual,
+          expensa_base_actual: form.cobra_expensa ? form.expensa_base_actual ?? null : null,
           impuesto_fijo: form.impuesto_fijo ?? null,
-          expensa_base_actual: form.cobra_expensa ? (form.expensa_base_actual ?? null) : null,
           fecha_ultimo_aumento: form.fecha_ultimo_aumento ?? null,
+          porcentaje_aumento: form.porcentaje_aumento,
+          periodicidad_aumento_meses: form.periodicidad_aumento_meses,
+          tipo_aumento: form.tipo_aumento,
+          cobra_expensa: form.cobra_expensa,
+          cobra_agua: form.cobra_agua,
+          cobra_luz: form.cobra_luz,
+        }
+        const editados = Object.fromEntries(Object.entries(cambios).filter(([campo, valor]) =>
+          valor !== (selected[campo as keyof typeof cambios] ?? null),
+        ))
+        if (!contratoEnCurso && selected.periodo_base_recuperado) editados.fecha_ultimo_aumento = null
+        await api.put(`/contratos/${selected.id_contratos}`, {
+          ...editados,
+          reconciliar_pendiente: reconciliar,
+          referencia_previa: precisionReferencia === 'inicio' ? 'inicio' : referenciaPrevia || undefined,
+          confirmacion_reemplazo: confirmacion,
         })
         contratoId = selected.id_contratos
         toast('Se actualizaron los cambios correctamente')
@@ -285,8 +319,12 @@ export default function Contratos() {
       setModal(null)
     } catch (err: unknown) {
       setUploading(false)
-      const msg = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? 'Error al guardar'
-      setErrorMsg(msg)
+      const detalle = (err as { response?: { data?: { detail?: string | ConflictoEdicion } } })?.response?.data?.detail
+      if (typeof detalle === 'object' && detalle && 'codigo' in detalle) {
+        setConflicto(detalle)
+      } else {
+        setErrorMsg(typeof detalle === 'string' ? detalle : 'Error al guardar')
+      }
     } finally {
       setSaving(false)
     }
@@ -341,9 +379,6 @@ export default function Contratos() {
   const aumentoPendiente = modal === 'editar' && selected
     ? aumentosPendientes[selected.id_contratos]
     : undefined
-  const alquilerConAumento = aumentoPendiente
-    ? Math.round((form.alquiler_base_actual || 0) * (1 + aumentoPendiente.porcentaje_alquiler_propuesto / 100))
-    : 0
 
   // IDs de inquilinos que ya tienen contrato activo NO vencido
   const idsConContratoActivo = new Set(
@@ -679,15 +714,33 @@ export default function Contratos() {
             </div>
 
             {aumentoPendiente && (
-              <div className="mt-4 flex items-start gap-2 px-3 py-2 bg-blue-50 border border-blue-100 rounded-lg text-xs text-blue-700">
-                <span className="mt-0.5 shrink-0">ℹ️</span>
-                <span>
-                  Este contrato tiene un aumento pendiente de{' '}
-                  <strong>{aumentoPendiente.porcentaje_alquiler_propuesto.toFixed(2)} %</strong> para{' '}
-                  <strong>{MESES[aumentoPendiente.mes - 1]} {aumentoPendiente.anio}</strong>.
-                  El alquiler que cargues acá se toma como base y el aumento se recalcula sobre él:
-                  se cobrará <strong className="font-mono">{formatMoneda(alquilerConAumento)}</strong>.
-                </span>
+              <div className="mt-4 space-y-2 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-sm text-blue-800">
+                <p>Aumento pendiente de <strong>{MESES[aumentoPendiente.mes - 1]} {aumentoPendiente.anio}</strong>.</p>
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={reconciliar} onChange={e => setReconciliar(e.target.checked)} />
+                  Revisar el pendiente con la configuración guardada
+                </label>
+                {aumentoPendiente.anio === new Date().getFullYear() && aumentoPendiente.mes === new Date().getMonth() + 1 && (
+                  <p className="text-xs">Si corregís un importe base y el aumento sigue vigente, se recalcula sobre ese importe.</p>
+                )}
+              </div>
+            )}
+
+            {conflicto?.codigo === 'REFERENCIA_PREVIA_REQUERIDA' && (
+              <div className="mt-4 space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                <p>{conflicto.mensaje}</p>
+                <select aria-label="Precisión de la referencia" value={precisionReferencia} onChange={e => {
+                  setPrecisionReferencia(e.target.value as typeof precisionReferencia)
+                  setReferenciaPrevia('')
+                }} className="rounded border bg-white p-2">
+                  <option value="date">Fecha comprobada</option>
+                  <option value="month">Solo conozco el mes</option>
+                  <option value="inicio">Se usaba el inicio del contrato</option>
+                </select>
+                {precisionReferencia !== 'inicio' && (
+                  <input aria-label="Referencia previa" type={precisionReferencia} value={referenciaPrevia}
+                    onChange={e => setReferenciaPrevia(e.target.value)} className="ml-2 rounded border bg-white p-2" />
+                )}
               </div>
             )}
 
@@ -725,7 +778,7 @@ export default function Contratos() {
                     <Label required>Alquiler inicial del contrato</Label>
                     <input type="number" className={clasesCampo(errores, 'alquiler_base_inicial')}
                       value={form.alquiler_base_inicial || ''}
-                      disabled={soloLectura}
+                      disabled={modal !== 'crear'}
                       onChange={e => { limpiarError('alquiler_base_inicial'); setForm(f => ({ ...f, alquiler_base_inicial: Number(e.target.value) })) }}
                       placeholder="Monto con el que comenzó"
                     />
@@ -740,7 +793,7 @@ export default function Contratos() {
                     />
                   </div>
                   <div className="col-span-2">
-                    <Label required>¿Cuándo fue el último aumento aplicado?</Label>
+                    <Label required={modal === 'crear'}>Fecha del último aumento</Label>
                     <input
                       type="date"
                       className={clasesCampo(errores, 'fecha_ultimo_aumento')}
@@ -748,6 +801,11 @@ export default function Contratos() {
                       disabled={soloLectura}
                       onChange={e => { limpiarError('fecha_ultimo_aumento'); setForm(f => ({ ...f, fecha_ultimo_aumento: e.target.value || undefined })) }}
                     />
+                    {selected?.periodo_base_recuperado && !form.fecha_ultimo_aumento && (
+                      <p className="mt-1 text-xs text-gray-600">
+                        Mes de referencia recuperado: {selected.periodo_base_recuperado.slice(0, 7)}.
+                      </p>
+                    )}
                   </div>
                   {form.cobra_expensa && (
                     <>
@@ -755,7 +813,7 @@ export default function Contratos() {
                         <Label required>Expensa inicial del contrato</Label>
                         <input type="number" className={clasesCampo(errores, 'expensa_base_inicial')}
                           value={form.expensa_base_inicial || ''}
-                          disabled={soloLectura}
+                          disabled={modal !== 'crear'}
                           onChange={e => { limpiarError('expensa_base_inicial'); setForm(f => ({ ...f, expensa_base_inicial: Number(e.target.value) || undefined })) }}
                           placeholder="Expensa con la que comenzó"
                         />
@@ -843,10 +901,29 @@ export default function Contratos() {
                 {soloLectura ? 'Cerrar' : 'Cancelar'}
               </button>
               {!soloLectura && (
-                <button onClick={guardar} disabled={saving || uploading} className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-60">
+                <button onClick={() => guardar()} disabled={saving || uploading ||
+                  (conflicto?.codigo === 'REFERENCIA_PREVIA_REQUERIDA' && precisionReferencia !== 'inicio' && !referenciaPrevia)}
+                  className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-60">
                   {saving ? 'Guardando...' : uploading ? 'Subiendo...' : 'Guardar'}
                 </button>
               )}
+            </div>
+          </div>
+        </ModalShell>
+      )}
+
+      {conflicto?.codigo === 'CONFIRMAR_REEMPLAZO' && modal === 'editar' && (
+        <ModalShell max="max-w-lg">
+          <div className="p-6 space-y-4" role="alertdialog" aria-label="Confirmar reemplazo del aumento">
+            <h3 className="text-lg font-bold text-gray-800">Reemplazar el aumento pendiente</h3>
+            <p className="text-sm text-gray-700">{conflicto.mensaje} Período {conflicto.periodo.slice(0, 7)}.</p>
+            <div className="text-sm text-gray-700">
+              {conflicto.importes?.alquiler != null && <Dato etiqueta="Alquiler aplicado" mono>{formatMoneda(conflicto.importes.alquiler)}</Dato>}
+              {conflicto.importes?.expensa != null && <Dato etiqueta="Expensa aplicada" mono>{formatMoneda(conflicto.importes.expensa)}</Dato>}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setConflicto(null)} disabled={saving} className="rounded border px-4 py-2 text-sm">Cancelar</button>
+              <button onClick={() => guardar(conflicto.confirmacion)} disabled={saving} className="rounded bg-blue-600 px-4 py-2 text-sm text-white">Confirmar reemplazo</button>
             </div>
           </div>
         </ModalShell>

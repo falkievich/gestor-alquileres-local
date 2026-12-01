@@ -57,7 +57,7 @@ id_inq = r.json()["id_inquilinos"]
 def crear_contrato(dep, **kw):
     base = {
         "id_departamentos": dep, "id_inquilinos": id_inq,
-        "fecha_inicio": f"{ANIO}-{MES:02d}-01", "fecha_fin": f"{ANIO + 1}-{MES:02d}-01",
+        "fecha_inicio": f"{ANIO_A2}-{MES_A2:02d}-01", "fecha_fin": f"{ANIO + 1}-{MES:02d}-01",
         "alquiler_base_actual": 120000, "tipo_aumento": "MANUAL",
         "porcentaje_aumento": 10.0, "periodicidad_aumento_meses": 12,
     }
@@ -266,6 +266,7 @@ id_c5 = crear_contrato(ids_dep[-1], fecha_inicio=f"{ANIO - 1}-{MES:02d}-01",
                        alquiler_base_actual=500100,
                        fecha_ultimo_aumento=f"{ANIO_A3}-{MES_A3:02d}-01")
 with Session(engine) as s:
+    s.get(Contrato, id_c5).origen_alquiler_id = None  # El contrato también proviene de la base anterior.
     regs_c5 = {
         "a3": RegistroMensual(id_contratos=id_c5, anio=ANIO_A3, mes=MES_A3,
                               alquiler_calculado=500100, total=500100),

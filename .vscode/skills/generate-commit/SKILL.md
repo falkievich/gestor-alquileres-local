@@ -1,6 +1,6 @@
 ---
 name: generate-commit
-description: Genera el título y la descripción de un commit a partir de los cambios locales todavía no comiteados.
+description: Genera un título Conventional Commits y una descripción de los cambios locales todavía no comiteados, listos para copiar.
 disable-model-invocation: true
 ---
 
@@ -16,18 +16,16 @@ El usuario realizará el commit manualmente.
 
 - NO ejecutar `git add`, `git commit`, `git push` ni ningún comando que modifique el repositorio.
 - NO modificar, crear ni eliminar archivos.
-- Analizar únicamente cambios sin comitear: staged, unstaged y archivos nuevos.
+- Analizar únicamente cambios sin comitear: staged, unstaged y archivos nuevos (incluidos los untracked relevantes).
 - NO incluir cambios que ya estén comiteados.
-- NO inventar información.
+- NO inventar información ni atribuir comportamientos no comprobados.
 - Responder únicamente con el commit listo para copiar.
 
 ## Minimizar tokens
 
-Aprovechar primero el contexto reciente del chat para entender qué se implementó.
+Aprovechar primero el contexto reciente del chat para entender qué se implementó, pero confirmar todo con los cambios reales del repositorio.
 
-Luego verificar únicamente los cambios reales del repositorio.
-
-Priorizar:
+Priorizar estos comandos de solo lectura:
 
 `git status --short`
 
@@ -35,11 +33,13 @@ Priorizar:
 
 `git diff --cached --stat`
 
-Después revisar solo los diffs necesarios:
+Después revisar únicamente los diffs necesarios:
 
 `git diff --unified=1`
 
 `git diff --cached --unified=1`
+
+Los archivos untracked no aparecen en `git diff`: leer su contenido cuando sea necesario para describirlos.
 
 Leer archivos completos únicamente cuando el diff no sea suficiente o el archivo sea nuevo.
 
@@ -47,154 +47,84 @@ NO recorrer ni analizar todo el proyecto.
 
 ## Título
 
-Crear una sola línea que describa de forma general el cambio principal.
+Usar la convención Conventional Commits:
 
-Debe ser breve, descriptivo y técnico pero entendible.
+`tipo(alcance-opcional): descripción breve`
 
-Ejemplo:
+Reglas:
 
-`Presupuesto de tokens por etapa: prompt real medido en vez de reserva estimada`
+- Elegir el tipo según el cambio principal realizado; no usar siempre el mismo prefijo.
+- Tipos habituales: `feat` (funcionalidad), `fix` (corrección), `refactor` (reestructuración sin cambio funcional), `perf` (rendimiento), `docs` (documentación), `style` (formato o estilo sin cambios funcionales), `test` (pruebas), `build` (build/dependencias), `ci` (integración continua), `chore` (mantenimiento).
+- Usar `feat`, no `feature/`. Los prefijos `feature/` y `bugfix/` corresponden habitualmente a nombres de ramas.
+- El alcance `(scope)` es opcional. Usarlo solo cuando identifique claramente un módulo o componente, por ejemplo `feat(voces):`.
+- Redactar la descripción en español, en minúsculas, con un verbo de acción en presente de valor imperativo: `agrega`, `corrige`, `simplifica`, `unifica`, `actualiza`.
+- Sin punto final, sin CamelCase ni PascalCase en la descripción, salvo nombres técnicos propios cuando sean necesarios.
+- Priorizar un título de 50 caracteres o menos en total; superar ligeramente ese límite solo si es imprescindible para mantener claridad.
+- Si se modificaron muchas áreas, resumir el propósito o cambio predominante en vez de enumerar funcionalidades en el título. Explicar los detalles en el cuerpo.
+- Elegir un solo tipo representativo. No inventar varios prefijos para un mismo commit.
 
-No usar automáticamente prefijos como `feat:`, `fix:`, `refactor:` o similares.
+Ejemplos:
+
+`feat(voces): agrega selección jurídica con llm`
+
+`fix(api): corrige errores de respuesta json`
+
+`refactor(llm): reorganiza servicios por módulo`
+
+`docs: actualiza documentación de arquitectura`
 
 ## Descripción
 
-Antes de redactar la descripción del commit, analizar todos los archivos modificados y clasificarlos por el área real del proyecto a la que pertenecen.
+Usar encabezados de área solo cuando correspondan a los archivos modificados, por ejemplo `BACKEND`, `FRONTEND`, `INFRAESTRUCTURA`, `DOCUMENTACIÓN`.
 
-NO usar ningún encabezado por defecto.
+Debajo de cada área, indicar cada archivo o grupo de archivos modificados y resumir sus cambios.
 
-Los encabezados deben surgir de los cambios reales encontrados. Primero clasificar los archivos y después redactar los apartados.
+- Mantener las rutas completas.
+- Si un archivo es nuevo, agregar `(nuevo)`.
+- Se pueden agrupar archivos cuando hayan recibido cambios relacionados o equivalentes.
+- Para cada archivo o grupo, usar normalmente entre 1 y 4 líneas de cambios, según su importancia.
+- Explicar qué cambió y, cuando aporte valor, para qué.
+- Mantener un nivel técnico intermedio y mencionar funciones, clases o variables cuando sea relevante.
+- Priorizar cambios funcionales, de arquitectura, validación y configuración; evitar detalles triviales, redundancias y explicaciones línea por línea.
+- No dedicar apartados a tests salvo que constituyan el propósito principal del commit.
+- Terminar con `RESULTADO` y entre 2 y 4 líneas que sinteticen las consecuencias principales, sin prometer beneficios no verificables.
 
-Reglas obligatorias de clasificación:
+## Formato de salida obligatorio
 
-- Archivos de backend, por ejemplo rutas dentro de `backend/`, APIs, routers, servicios, modelos, persistencia, lógica de negocio o tests propios del backend -> `BACKEND`.
-- Archivos de frontend, por ejemplo rutas dentro de `frontend/`, componentes, páginas, estilos, hooks, estado o lógica de interfaz -> `FRONTEND`.
-- Archivos de documentación, por ejemplo `README.md`, `Documentación/`, `docs/`, manuales o archivos cuya función principal sea documentar el proyecto -> `DOCUMENTACIÓN`.
-- Archivos de infraestructura, despliegue, Docker, contenedores, servidores, proxy o configuración externa de ejecución -> `INFRAESTRUCTURA`.
-- Workflows, pipelines o configuración específica de integración y despliegue continuo -> `CI/CD`.
-- Scripts auxiliares que no pertenezcan claramente al backend ni al frontend -> `SCRIPTS`.
-- Archivos específicamente dedicados a migraciones, estructura o administración de base de datos pueden usar `BASE DE DATOS` cuando constituyan un área diferenciada del cambio.
-- Si aparece otra área real del proyecto, crear un encabezado descriptivo equivalente.
+IMPORTANTE: La respuesta completa debe ir dentro de UN ÚNICO bloque de código Markdown con etiqueta `md`, usando delimitadores de triple acento grave. Es obligatorio incluso si el chat del IDE normalmente renderiza Markdown.
 
-La clasificación debe basarse en la ruta, el propósito del archivo y el cambio realizado. No seguir una plantilla fija ni asumir un área por el orden de los archivos en el diff.
+El bloque de código debe permitir copiar el contenido literalmente, conservando los guiones `- `, rutas, saltos de línea y espacios. No presentar listas renderizadas fuera del bloque.
 
-Reglas obligatorias para los apartados:
+Reglas:
 
-- Crear únicamente los apartados que tengan archivos modificados.
-- Si solo existen cambios de frontend, usar `FRONTEND`. NO incluir `BACKEND`.
-- Si solo existen cambios de backend, usar `BACKEND`. NO incluir `FRONTEND`.
-- Si existen cambios de frontend y documentación, usar únicamente `FRONTEND` y `DOCUMENTACIÓN`.
-- Si existen cambios de backend, frontend, infraestructura y documentación, crear esos cuatro apartados.
-- Un archivo `frontend/...` debe aparecer bajo `FRONTEND`, nunca bajo `BACKEND`.
-- Un archivo `backend/...` debe aparecer bajo `BACKEND`, nunca bajo `FRONTEND`.
-- `README.md`, `Documentación/...`, `docs/...` y otros archivos puramente documentales deben aparecer bajo `DOCUMENTACIÓN`.
-- Nunca colocar archivos de áreas diferentes bajo un mismo encabezado solo para reducir la cantidad de apartados.
-- Los encabezados no están limitados a `BACKEND`, `FRONTEND` y `DOCUMENTACIÓN`; deben representar las áreas realmente modificadas.
-- El primer encabezado de la descripción debe corresponder al primer grupo real de cambios. No comenzar con `BACKEND` salvo que efectivamente existan cambios de backend.
+- NO usar negritas, cursivas, tablas ni emojis dentro del commit.
+- NO usar `*` ni `•` como viñetas: cada cambio comienza literalmente con `- `.
+- NO agregar comentarios, explicaciones ni introducciones antes o después del bloque.
+- Escribir el título como primera línea y dejar una línea en blanco antes del cuerpo.
+- Escribir los encabezados de sección y rutas como texto simple, sin `#`.
+- Conservar nombres técnicos literales cuando sea importante, sin necesidad de rodearlos de backticks dentro del bloque.
 
-Antes de responder, realizar una verificación final:
+Ejemplo de respuesta (todo dentro de un único bloque `md`):
 
-- cada archivo modificado debe estar asignado al apartado correcto;
-- no debe existir ningún encabezado sin archivos propios;
-- no debe faltar un encabezado para un área que sí tenga cambios;
-- ningún archivo de frontend puede quedar bajo `BACKEND`;
-- ningún archivo de documentación puede quedar bajo `BACKEND` o `FRONTEND`.
+~~~md
+feat(voces): agrega selección jurídica con llm
 
-Debajo de cada apartado, indicar cada archivo o grupo de archivos modificados y resumir sus cambios.
+BACKEND
 
-Mantener la ruta completa.
+app/services/voces/seleccion_service.py (nuevo)
+- Incorpora selección de voces jurídicas a partir de candidatos detectados.
+- Valida las evidencias y la clasificación devueltas por el modelo.
 
-Si un archivo es nuevo, agregar `(nuevo)`.
-
-Se pueden agrupar archivos cuando hayan recibido cambios equivalentes.
-
-Para cada archivo o grupo usar normalmente entre 2 y 5 bullets.
-
-Los bullets deben:
-
-- explicar brevemente qué cambió;
-- tener un nivel técnico intermedio;
-- mencionar funciones, clases o variables cuando sea útil;
-- priorizar cambios funcionales, arquitectura, validaciones, tests y configuración;
-- evitar detalles triviales o explicaciones línea por línea.
-
-Ejemplo 1 — solo frontend y documentación:
-
-FRONTEND
-
-frontend/src/pages/Dashboard.tsx
-- Estandariza la alineación de columnas de importes, estados y acciones.
-- Mantiene los valores monetarios sin saltos de línea.
-
-frontend/src/pages/Contratos.tsx
-- Ajusta la alineación de fechas e importes según el estándar visual de las tablas.
+app/routers/voces.py
+- Integra la selección jurídica con el endpoint existente.
+- Incorpora derivación al proveedor de desborde cuando corresponde.
 
 DOCUMENTACIÓN
 
 README.md
-- Documenta el estándar de alineación aplicado a las tablas de la aplicación.
+- Actualiza la documentación de la nueva funcionalidad.
 
-Ejemplo 2 — solo backend:
-
-BACKEND
-
-backend/app/core/presupuesto.py (nuevo)
-- Centraliza el cálculo del presupuesto de tokens usando el prompt real y el margen disponible.
-- Incorpora `PresupuestoInsuficiente` para evitar llamadas que no entren correctamente en contexto.
-
-backend/tests/test_presupuesto.py (nuevo)
-- Cubre la fórmula central de presupuesto y sus límites.
-
-Ejemplo 3 — backend, frontend e infraestructura:
-
-BACKEND
-
-backend/app/service/mes_service.py
-- Centraliza la preparación de registros mensuales.
-
-FRONTEND
-
-frontend/src/pages/Dashboard.tsx
-- Adapta la interfaz a los datos generados por el backend.
-
-INFRAESTRUCTURA
-
-Dockerfile
-- Actualiza la configuración de construcción de la aplicación.
-
-## Formato de salida
-
-Responder únicamente en formato Markdown plano dentro del chat.
-
-Reglas obligatorias:
-
-- NO usar negritas.
-- NO usar cursivas.
-- NO usar `*` como bullet.
-- NO usar `•` como bullet.
-- NO usar tablas.
-- NO usar bloques de código.
-- NO agregar explicaciones antes o después.
-- Cada cambio debe comenzar obligatoriamente con `- `.
-- Mantener las rutas de archivos como texto normal.
-- Todos los encabezados de apartados que correspondan a los cambios reales, como `BACKEND`, `FRONTEND`, `DOCUMENTACIÓN`, `INFRAESTRUCTURA` u otros, deben escribirse como texto normal.
-- El título debe escribirse como texto normal.
-
-Formato exacto esperado:
-
-Título del commit
-
-<APARTADO QUE CORRESPONDA A LOS CAMBIOS REALES>
-
-ruta/del/archivo.ext
-- Descripción del cambio.
-- Descripción del cambio.
-
-<OTRO APARTADO, SOLO SI EXISTEN CAMBIOS DE ESA ÁREA>
-
-ruta/de/otro/archivo.ext
-- Descripción del cambio.
-
-No sustituir `<APARTADO QUE CORRESPONDA A LOS CAMBIOS REALES>` literalmente: debe reemplazarse por `BACKEND`, `FRONTEND`, `DOCUMENTACIÓN`, `INFRAESTRUCTURA` u otro encabezado que corresponda.
-
-No usar `BACKEND` como encabezado predeterminado.
+RESULTADO
+- Selección de voces con contexto jurídico y validación estructurada.
+- Integración con la infraestructura LLM existente.
+~~~

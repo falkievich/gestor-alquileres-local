@@ -1,19 +1,26 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select
-from typing import List, Optional
+from typing import Optional
 from datetime import date
-from app.db import get_session
+from app.db import get_session, iniciar_escritura
 from app.model.models import Contrato, RegistroMensual
 from app.crud import contratos as crud_contratos
 from app.crud import registros as crud_registros
-from app.model.models import ContratoRead, DepartamentoRead, InquilinoRead, RegistroMensualRead
+from app.crud import historial_aumentos as crud_historial
+from app.model.models import ContratoRead, DepartamentoRead, InquilinoRead
 from app.service.mes_service import (
     get_mes_actual,
     preparar_registro_mes,
     calcular_estado_servicios,
-    calcular_proximo_aumento,
     total_efectivo_registro,
     contrato_vigente_para_mes,
+    contrato_preparable,
+    corresponde_aumento,
+    cobro_bloqueado_icl,
+    mes_actual,
+    periodo_de,
+    registro_operable,
+    vista_registro,
 )
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -27,28 +34,14 @@ def get_dashboard(session: Session = Depends(get_session)):
     resultado = []
 
     for contrato in contratos:
-        # No mostrar contratos cuya fecha de inicio aún no llegó
-        if contrato.fecha_inicio > hoy:
-            continue
-
-        # No preparar/mostrar meses posteriores al vencimiento del contrato
-        # (el mes de fecha_fin sigue siendo válido).
-        if not contrato_vigente_para_mes(contrato, anio, mes):
+        if not contrato_preparable(contrato, mes_actual()) and not contrato.periodo_recalculo_efectivo:
             continue
 
         # Aplica el aumento si corresponde y crea (o reutiliza) el registro
         # mensual con los valores congelados (misma lógica que Servicios).
-        registro, porcentaje_aplicado = preparar_registro_mes(
-            session, contrato, anio, mes)
-
-        total_calculado = total_efectivo_registro(registro)
-
-        # Actualizar total en DB
-        if registro.total != total_calculado:
-            from app.crud.registros import RegistroMensualUpdate
-            crud_registros.update_registro(
-                session, registro.id_registros_mensuales, RegistroMensualUpdate(total=total_calculado))
-            registro.total = total_calculado
+        registro, _ = preparar_registro_mes(session, contrato, anio, mes, omitir_fuera=True)
+        if registro is None:
+            continue
 
         estado_servicios = calcular_estado_servicios(contrato, registro)
 
@@ -60,21 +53,21 @@ def get_dashboard(session: Session = Depends(get_session)):
 
         resultado.append({
             "contrato": ContratoRead.model_validate(contrato),
-            "registro": RegistroMensualRead.model_validate(registro),
+            "registro": vista_registro(contrato, registro),
             "departamento": DepartamentoRead.model_validate(dep) if dep else None,
             "inquilino": InquilinoRead.model_validate(inq) if inq else None,
             "estado_servicios": estado_servicios,
             "vencido": vencido,
             "anio": anio,
             "mes": mes,
-            "total": total_calculado,
+            "total": registro.total if registro.pagado else total_efectivo_registro(registro),
+            "cobro_bloqueado_icl": cobro_bloqueado_icl(contrato, registro),
             "atrasado": False,
         })
 
     # Cobros atrasados: registros de meses anteriores sin cobrar. Se listan
     # con sus montos históricos congelados (override ?? calculado), sin
-    # preparar ni crear nada. Incluye contratos finalizados mientras el
-    # registro no esté pagado y su mes esté dentro de la vigencia.
+    # preparar ni crear nada.
     from sqlalchemy import or_
     registros_atrasados = session.exec(
         select(RegistroMensual).where(
@@ -94,7 +87,7 @@ def get_dashboard(session: Session = Depends(get_session)):
             continue
         # Solo contratos activos: los pendientes de contratos cerrados
         # permanecen en DB pero no reaparecen en las vistas operativas.
-        if contrato.estado != 'activo':
+        if contrato.estado != 'activo' or not contrato_vigente_para_mes(contrato, reg_atrasado.anio, reg_atrasado.mes):
             continue
         from app.model.models import Departamento, Inquilino
         dep = session.get(Departamento, contrato.id_departamentos)
@@ -106,7 +99,7 @@ def get_dashboard(session: Session = Depends(get_session)):
 
         resultado.append({
             "contrato": ContratoRead.model_validate(contrato),
-            "registro": RegistroMensualRead.model_validate(reg_atrasado),
+            "registro": vista_registro(contrato, reg_atrasado),
             "departamento": DepartamentoRead.model_validate(dep) if dep else None,
             "inquilino": InquilinoRead.model_validate(inq) if inq else None,
             "estado_servicios": estado_servicios,
@@ -114,6 +107,7 @@ def get_dashboard(session: Session = Depends(get_session)):
             "anio": reg_atrasado.anio,
             "mes": reg_atrasado.mes,
             "total": total_efectivo,
+            "cobro_bloqueado_icl": cobro_bloqueado_icl(contrato, reg_atrasado),
             "atrasado": True,
         })
 
@@ -148,7 +142,7 @@ def get_historial_pagos(
         dep = session.get(Departamento, contrato.id_departamentos)
         inq = session.get(Inquilino, contrato.id_inquilinos)
         resultado.append({
-            "registro": RegistroMensualRead.model_validate(reg),
+            "registro": vista_registro(contrato, reg),
             "contrato": ContratoRead.model_validate(contrato),
             "departamento": DepartamentoRead.model_validate(dep) if dep else None,
             "inquilino": InquilinoRead.model_validate(inq) if inq else None,
@@ -164,33 +158,38 @@ def get_historial_pagos(
 
 @router.post("/registros/{id_registro}/pagado")
 def marcar_pagado(id_registro: int, session: Session = Depends(get_session)):
-    registro = session.get(RegistroMensual, id_registro)
-    if not registro:
-        raise HTTPException(status_code=404, detail="Registro no encontrado")
+    iniciar_escritura(session)
+    registro = crud_registros.get_registro_por_id(session, id_registro)
+    if registro.pagado:
+        return registro
     contrato = session.get(Contrato, registro.id_contratos)
     if not contrato:
         raise HTTPException(status_code=404, detail="Contrato no encontrado")
     # Un mes posterior al vencimiento del contrato no se puede cobrar.
-    if not contrato_vigente_para_mes(contrato, registro.anio, registro.mes):
+    if not registro_operable(contrato, registro):
         raise HTTPException(
             status_code=409,
-            detail="No se puede cobrar un mes posterior a la fecha de "
-                   f"vencimiento ({contrato.fecha_fin.isoformat()}) del contrato")
+            detail="No se puede cobrar un registro fuera de vigencia.")
+    if cobro_bloqueado_icl(contrato, registro):
+        raise HTTPException(status_code=409, detail="El cobro espera el recálculo del aumento ICL.")
+    if (
+        contrato.tipo_aumento == "MANUAL" and periodo_de(registro) == mes_actual()
+        and corresponde_aumento(contrato, registro.anio, registro.mes)
+        and not crud_historial.get_by_contrato_periodo(session, contrato.id_contratos, registro.anio, registro.mes)
+    ):
+        raise HTTPException(status_code=409, detail="Actualizá el Dashboard para preparar el aumento antes de cobrar.")
     estado_servicios = calcular_estado_servicios(contrato, registro)
     if estado_servicios != "OK":
         raise HTTPException(
             status_code=400, detail="No se puede marcar pagado: servicios pendientes")
-    from app.crud.registros import RegistroMensualUpdate
-    actualizado = crud_registros.update_registro(
-        session, id_registro, RegistroMensualUpdate(pagado=True))
-
-    # Consolidar el aumento PENDIENTE de este contrato/período, si existe:
-    # a partir de aquí el aumento queda inmutable como histórico.
-    from app.crud import historial_aumentos as crud_historial
+    registro.total = total_efectivo_registro(registro)
+    registro.pagado = True
     crud_historial.consolidar_pendiente(
         session, registro.id_contratos, registro.anio, registro.mes)
 
-    return actualizado
+    session.commit()
+    session.refresh(registro)
+    return registro
 
 
 @router.post("/registros/{id_registro}/override")
@@ -201,27 +200,22 @@ def override_registro(
     nota_override: Optional[str] = None,
     session: Session = Depends(get_session)
 ):
-    registro = session.get(RegistroMensual, id_registro)
-    if not registro:
-        raise HTTPException(status_code=404, detail="Registro no encontrado")
+    iniciar_escritura(session)
+    registro = crud_registros.get_registro_por_id(session, id_registro)
+    if registro.pagado:
+        raise HTTPException(status_code=409, detail="El registro ya está pagado.")
     contrato = session.get(Contrato, registro.id_contratos)
     if not contrato:
         raise HTTPException(status_code=404, detail="Contrato no encontrado")
-    # No se permiten ajustes sobre meses posteriores al vencimiento.
-    if not contrato_vigente_para_mes(contrato, registro.anio, registro.mes):
+    if not registro_operable(contrato, registro):
         raise HTTPException(
             status_code=409,
-            detail="No se pueden ajustar meses posteriores a la fecha de "
-                   f"vencimiento ({contrato.fecha_fin.isoformat()}) del contrato")
-
-    from app.crud.registros import RegistroMensualUpdate
-    update_data = RegistroMensualUpdate(
-        alquiler_override=alquiler_override,
-        expensa_override=expensa_override,
-        nota_override=nota_override,
-    )
-    registro = crud_registros.update_registro(
-        session, id_registro, update_data)
-
-    total_calculado = total_efectivo_registro(registro)
-    return crud_registros.update_registro(session, id_registro, RegistroMensualUpdate(total=total_calculado))
+            detail="No se puede ajustar un registro fuera de vigencia.")
+    registro.alquiler_override = alquiler_override
+    if registro.cobra_expensa is not False:
+        registro.expensa_override = expensa_override
+    registro.nota_override = nota_override
+    registro.total = total_efectivo_registro(registro)
+    session.commit()
+    session.refresh(registro)
+    return registro
