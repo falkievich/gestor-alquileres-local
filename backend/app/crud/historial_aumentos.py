@@ -5,6 +5,8 @@ from sqlmodel import Session, select
 
 from app.model.models import HistorialAumento
 
+ESTADOS_VIGENTES = ("PENDIENTE", "CONSOLIDADO")
+
 
 def get_by_id(
     session: Session, id_historial_aumentos: int
@@ -21,29 +23,13 @@ def existe_posterior(
     return session.exec(
         select(HistorialAumento).where(
             HistorialAumento.id_contratos == id_contratos,
+            HistorialAumento.estado.in_(ESTADOS_VIGENTES),
             or_(
                 HistorialAumento.anio > anio,
                 (HistorialAumento.anio == anio) & (HistorialAumento.mes > mes),
             ),
         )
     ).first() is not None
-
-
-def get_ultimo_pendiente(
-    session: Session, id_contratos: int
-) -> Optional[HistorialAumento]:
-    """
-    Aumento PENDIENTE más reciente del contrato: el único re-calculable
-    (los pendientes anteriores solo pueden cobrarse, no modificarse).
-    """
-    return session.exec(
-        select(HistorialAumento).where(
-            HistorialAumento.id_contratos == id_contratos,
-            HistorialAumento.estado == "PENDIENTE",
-        ).order_by(
-            HistorialAumento.anio.desc(), HistorialAumento.mes.desc(),
-        )
-    ).first()
 
 
 def get_by_contrato_periodo(
@@ -55,6 +41,7 @@ def get_by_contrato_periodo(
             HistorialAumento.id_contratos == id_contratos,
             HistorialAumento.anio == anio,
             HistorialAumento.mes == mes,
+            HistorialAumento.estado.in_(ESTADOS_VIGENTES),
         )
     ).first()
 
@@ -62,7 +49,9 @@ def get_by_contrato_periodo(
 def listar(session: Session) -> List[HistorialAumento]:
     """Historial completo, del más reciente al más viejo."""
     return session.exec(
-        select(HistorialAumento).order_by(
+        select(HistorialAumento).where(
+            HistorialAumento.estado.in_(ESTADOS_VIGENTES),
+        ).order_by(
             HistorialAumento.anio.desc(), HistorialAumento.mes.desc(),
             HistorialAumento.id_historial_aumentos.desc(),
         )
@@ -90,15 +79,4 @@ def consolidar_pendiente(
     historial.fecha_consolidacion = datetime.now()
     historial.fecha_actualizacion = datetime.now()
     session.add(historial)
-    session.commit()
-    session.refresh(historial)
-    return historial
-
-
-def actualizar(session: Session, historial: HistorialAumento) -> HistorialAumento:
-    """Guarda cambios sobre un historial existente actualizando el timestamp."""
-    historial.fecha_actualizacion = datetime.now()
-    session.add(historial)
-    session.commit()
-    session.refresh(historial)
     return historial

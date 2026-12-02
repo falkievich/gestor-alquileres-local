@@ -41,6 +41,7 @@ export interface Contrato {
   ultimo_aumento_anio?: number
   ultimo_aumento_mes?: number
   fecha_ultimo_aumento?: string
+  periodo_base_recuperado?: string | null
   cobra_expensa: boolean
   cobra_agua: boolean
   cobra_luz: boolean
@@ -81,6 +82,9 @@ export interface RegistroMensual {
   agua?: number
   luz?: number
   impuesto?: number
+  cobra_expensa?: boolean | null
+  cobra_agua?: boolean | null
+  cobra_luz?: boolean | null
   pagado: boolean
   total: number
   porcentaje_aumento_usado?: number
@@ -92,6 +96,7 @@ export interface DashboardItem {
   departamento: Departamento
   inquilino: Inquilino
   estado_servicios: 'OK' | 'Pendiente'
+  cobro_bloqueado_icl?: boolean
   vencido: boolean
   anio: number
   mes: number
@@ -148,6 +153,7 @@ export interface HistorialAumentoDetalle {
   mes: number
   estado: 'PENDIENTE' | 'CONSOLIDADO'
   tipo_aumento: 'MANUAL' | 'ICL' | 'SIN_AUMENTO'
+  periodo_debido?: string | null
   alquiler_anterior: number
   alquiler_propuesto: number
   alquiler_aplicado: number

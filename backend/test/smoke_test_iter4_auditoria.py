@@ -7,6 +7,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from datetime import date
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from app.main import app
 from app.db import engine
@@ -122,7 +123,7 @@ with Session(engine) as s:
     res = mes_service.aplicar_aumento_si_corresponde(s, c1, ANIO, MES)
 check("C1 corto: no aumenta antes de periodicidad", res is None)
     # proximo = MES+1 (mes de vencimiento): permitido
-with Session(engine) as s:
+with patch.object(mes_service, "get_mes_actual", return_value=sumar_meses(ANIO, MES, 1)), Session(engine) as s:
     c1 = s.get(Contrato, id_c1)
     res = mes_service.aplicar_aumento_si_corresponde(s, c1, *sumar_meses(ANIO, MES, 1))
 check("C1 corto: aumento en mes de vencimiento permitido", res == 10.0, str(res))

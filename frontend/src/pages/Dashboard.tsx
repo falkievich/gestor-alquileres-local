@@ -31,9 +31,9 @@ type FilaCobro = Pick<DashboardItem, 'contrato' | 'registro'>
  */
 function columnasConDatos(filas: FilaCobro[]) {
   return {
-    expensa: filas.some(f => f.contrato.cobra_expensa && (f.registro.expensa_override ?? f.registro.expensa_calculada) != null),
-    agua: filas.some(f => f.contrato.cobra_agua && f.registro.agua != null),
-    luz: filas.some(f => f.contrato.cobra_luz && f.registro.luz != null),
+    expensa: filas.some(f => f.registro.cobra_expensa && (f.registro.expensa_override ?? f.registro.expensa_calculada) != null),
+    agua: filas.some(f => f.registro.cobra_agua && f.registro.agua != null),
+    luz: filas.some(f => f.registro.cobra_luz && f.registro.luz != null),
     impuesto: filas.some(f => f.registro.impuesto != null),
   }
 }
@@ -378,7 +378,7 @@ export default function Dashboard() {
                           </td>
                           <td className="px-4 py-3 font-medium text-gray-800">
                             {formatDepto(h.departamento?.piso, h.departamento?.codigo)}
-                            {(reg.alquiler_override != null || reg.expensa_override != null) && (
+                            {(reg.alquiler_override != null || (reg.cobra_expensa && reg.expensa_override != null)) && (
                               <span className="ml-2 inline-block text-xs bg-yellow-100 text-yellow-700 px-1.5 py-0.5 rounded font-semibold">
                                 Ajustado
                               </span>
@@ -387,20 +387,20 @@ export default function Dashboard() {
                           <td className="px-4 py-3 text-gray-700">{h.inquilino?.nombre_apellido}</td>
                     <td className="px-4 py-3 text-left font-mono whitespace-nowrap">{formatMoneda(alq)}</td>
                           <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsHistorial.expensa)}`}>
-                            {h.contrato.cobra_expensa ? formatMoneda(exp) : <span className="text-gray-400">-</span>}
+                            {reg.cobra_expensa ? formatMoneda(exp) : <span className="text-gray-400">-</span>}
                           </td>
                           <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsHistorial.agua)}`}>
-                            {h.contrato.cobra_agua ? (reg.agua != null ? formatMoneda(reg.agua) : <span className="text-gray-400">-</span>) : <span className="text-gray-400">-</span>}
+                            {reg.cobra_agua ? (reg.agua != null ? formatMoneda(reg.agua) : <span className="text-gray-400">-</span>) : <span className="text-gray-400">-</span>}
                           </td>
                           <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsHistorial.luz)}`}>
-                            {h.contrato.cobra_luz ? (reg.luz != null ? formatMoneda(reg.luz) : <span className="text-gray-400">-</span>) : <span className="text-gray-400">-</span>}
+                            {reg.cobra_luz ? (reg.luz != null ? formatMoneda(reg.luz) : <span className="text-gray-400">-</span>) : <span className="text-gray-400">-</span>}
                           </td>
                           <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsHistorial.impuesto)}`}>
                             {reg.impuesto != null ? formatMoneda(reg.impuesto) : <span className="text-gray-400">-</span>}
                           </td>
                           <td className="px-4 py-3 text-center font-bold font-mono text-green-700">{formatMoneda(h.total)}</td>
                           <td className="px-4 py-3 text-center print:hidden">
-                            {(reg.alquiler_override != null || reg.expensa_override != null) && (
+                            {(reg.alquiler_override != null || (reg.cobra_expensa && reg.expensa_override != null)) && (
                               <button
                                 onClick={() => setDetalleAjusteModal(h)}
                                 className="inline-flex items-center gap-1 text-xs px-2 py-1 bg-yellow-50 border border-yellow-300 text-yellow-700 rounded hover:bg-yellow-100 transition"
@@ -500,7 +500,7 @@ export default function Dashboard() {
                             Vencido
                           </span>
                         )}
-                        {(reg.alquiler_override != null || reg.expensa_override != null) && (
+                        {(reg.alquiler_override != null || (reg.cobra_expensa && reg.expensa_override != null)) && (
                           <span className="inline-block text-xs bg-yellow-100 text-yellow-700 px-1.5 py-0.5 rounded font-semibold">
                             Ajustado
                           </span>
@@ -509,12 +509,12 @@ export default function Dashboard() {
                     </td>
                     <td className="px-4 py-3 text-gray-700">{item.inquilino?.nombre_apellido}</td>
                     <td className="px-4 py-3 text-left font-mono whitespace-nowrap">{formatMoneda(alq)}</td>
-                    <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsCobros.expensa)}`}>{item.contrato.cobra_expensa ? formatMoneda(exp) : <span className="text-gray-400">-</span>}</td>
+                    <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsCobros.expensa)}`}>{reg.cobra_expensa ? formatMoneda(exp) : <span className="text-gray-400">-</span>}</td>
                     <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsCobros.agua)}`}>
-                      {item.contrato.cobra_agua ? (reg.agua != null ? formatMoneda(reg.agua) : <span className="text-orange-500">Pend.</span>) : <span className="text-gray-400">-</span>}
+                      {reg.cobra_agua ? (reg.agua != null ? formatMoneda(reg.agua) : <span className="text-orange-500">Pend.</span>) : <span className="text-gray-400">-</span>}
                     </td>
                     <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsCobros.luz)}`}>
-                      {item.contrato.cobra_luz ? (reg.luz != null ? formatMoneda(reg.luz) : <span className="text-orange-500">Pend.</span>) : <span className="text-gray-400">-</span>}
+                      {reg.cobra_luz ? (reg.luz != null ? formatMoneda(reg.luz) : <span className="text-orange-500">Pend.</span>) : <span className="text-gray-400">-</span>}
                     </td>
                     <td className={`px-4 py-3 text-left font-mono whitespace-nowrap ${colPrint(colsCobros.impuesto)}`}>
                       {reg.impuesto != null ? formatMoneda(reg.impuesto) : <span className="text-gray-400">-</span>}
@@ -532,7 +532,9 @@ export default function Dashboard() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-center">
-                      {reg.pagado ? (
+                      {item.cobro_bloqueado_icl && !reg.pagado ? (
+                        <span className="text-xs font-semibold text-amber-700">Espera recálculo ICL</span>
+                      ) : reg.pagado ? (
                         <div className="inline-flex flex-col items-center gap-0.5">
                           <span className="inline-flex items-center gap-1 text-blue-600 text-xs font-semibold">
                             <CheckCircle2 size={14} /> Pagado
@@ -549,7 +551,7 @@ export default function Dashboard() {
                     </td>
                     <td className="px-4 py-3 text-center print:hidden">
                       <div className="flex gap-1 justify-center whitespace-nowrap">
-                        {!reg.pagado && item.estado_servicios === 'OK' && (
+                        {!reg.pagado && !item.cobro_bloqueado_icl && item.estado_servicios === 'OK' && (
                           <button
                             onClick={() => setConfirmarPagoModal(item)}
                             className="text-xs px-2 py-1 bg-green-600 text-white rounded hover:bg-green-700 transition"
@@ -694,7 +696,7 @@ export default function Dashboard() {
         const expDelta = overrideData.expensa_delta !== '' ? Number(overrideData.expensa_delta) : 0
         const alqFinal = alqBase + alqDelta
         const expFinal = expBase + expDelta
-        const tieneOverride = reg.alquiler_override != null || reg.expensa_override != null
+        const tieneOverride = reg.alquiler_override != null || (reg.cobra_expensa && reg.expensa_override != null)
         return (
         <ModalShell max="max-w-lg">
           <div className="p-6">
@@ -723,7 +725,7 @@ export default function Dashboard() {
                   </p>
                 )}
               </div>
-              {overrideModal.contrato.cobra_expensa && (
+              {overrideModal.registro.cobra_expensa && (
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">
                     Ajuste expensa · Base: {formatMoneda(expBase)}
@@ -822,7 +824,7 @@ export default function Dashboard() {
                 </div>
 
                 {/* Expensa (solo si cobra) */}
-                {h.contrato.cobra_expensa && (
+                {reg.cobra_expensa && (
                   <div className="rounded-lg border border-gray-200 overflow-hidden">
                     <div className="bg-gray-50 px-4 py-2 text-xs font-semibold text-gray-500 uppercase tracking-wide">Expensa</div>
                     <div className="px-4 py-3 grid grid-cols-2 gap-3 text-sm">
@@ -896,19 +898,19 @@ export default function Dashboard() {
                   <span className="text-gray-500">Alquiler</span>
                   <span className="font-mono text-gray-700">{formatMoneda(reg.alquiler_override ?? reg.alquiler_calculado)}</span>
                 </div>
-                {item.contrato.cobra_expensa && (
+                {reg.cobra_expensa && (
                   <div className="flex justify-between py-0.5">
                     <span className="text-gray-500">Expensa</span>
                     <span className="font-mono text-gray-700">{formatMoneda(reg.expensa_override ?? reg.expensa_calculada)}</span>
                   </div>
                 )}
-                {item.contrato.cobra_agua && reg.agua != null && (
+                {reg.cobra_agua && reg.agua != null && (
                   <div className="flex justify-between py-0.5">
                     <span className="text-gray-500">Agua</span>
                     <span className="font-mono text-gray-700">{formatMoneda(reg.agua)}</span>
                   </div>
                 )}
-                {item.contrato.cobra_luz && reg.luz != null && (
+                {reg.cobra_luz && reg.luz != null && (
                   <div className="flex justify-between py-0.5">
                     <span className="text-gray-500">Luz</span>
                     <span className="font-mono text-gray-700">{formatMoneda(reg.luz)}</span>

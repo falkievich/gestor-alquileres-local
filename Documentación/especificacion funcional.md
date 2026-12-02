@@ -86,8 +86,9 @@ mensual puntual sin afectar el contrato:
   contrato (el mes de vencimiento sí es cobrable).
 - Al cobrar un mes que tenía un aumento **PENDIENTE**, ese aumento pasa
   automáticamente a **CONSOLIDADO** y queda inmutable (ver Aumentos).
-- Un atrasado se cobra igual que cualquier mes: con sus montos históricos
-  congelados; no se regeneran ni recalculan.
+- Un atrasado se cobra por el total del registro de su período. Si ese
+  importe depende de una corrección ICL a la espera del índice, el cobro
+  queda bloqueado hasta resolverla.
 
 ### Historial de pagos (Mostrar pagados)
 
@@ -102,8 +103,10 @@ mensual puntual sin afectar el contrato:
 ### Cobros atrasados (meses anteriores sin cobrar)
 
 - El Dashboard también lista los registros de meses anteriores que siguen sin
-  pagar, con sus **montos históricos congelados** (no se regeneran ni
-  recalculan; los ajustes manuales previos se conservan).
+  pagar con sus **montos históricos congelados**. La modificación o la
+  corrección del último aumento pendiente puede actualizar los importes
+  automáticos de meses sin cobrar que deriven de él. Los ajustes y servicios
+  cargados se conservan.
 - Se muestran **arriba** del mes en curso, ordenados del más antiguo al más
   reciente, identificados con el badge **"Atrasado · Mes Año"** (ver
   convenciones ui).
@@ -138,7 +141,11 @@ Pantalla para cargar los valores de **agua y luz** por departamento.
 - Los servicios ya cargados permanecen visibles y **se pueden editar**
   hasta que el cobro del mes sea registrado como pagado; al quedar pagado el
   registro ya no aparece (y no se puede volver a editar).
-- No se puede editar el servicio de un mes ya cobrado (rechazo del backend).
+- Un mes pagado queda protegido. En atrasados de una base anterior, los
+  importes ya registrados se conservan y se pueden mostrar aunque el contrato
+  haya cambiado. Una carga faltante sin constancia histórica no se exige
+  automáticamente. Si el formulario permite cargarla, guardarla deja
+  constancia para ese mes.
 - No se pueden cargar servicios de meses posteriores al vencimiento del
   contrato (el mes de vencimiento sí es válido).
 
@@ -243,33 +250,36 @@ ya lleva un tiempo en curso?"** abre los campos obligatorios:
 - **Fecha del último aumento:** el sistema calcula el próximo aumento a partir
   de esta fecha + la periodicidad, tomando como base el alquiler actual.
 
-Si un contrato no tiene fecha de último aumento (ni registro de aumentos
-previos), Aumentos lo señala para que se complete la fecha editando el
+Si no hay una referencia anterior, el calendario parte del inicio del
 contrato.
 
 ### Edición de contrato
 
-- Departamento e inquilino **no son modificables** una vez creado.
-- **Fecha de inicio bloqueada** cuando el contrato ya tiene meses cobrados
-  (cambiarla alteraría el calendario de aumentos).
-- Al editar el alquiler/expensa actual o el impuesto fijo, los registros
-  mensuales **no pagados, sin ajuste manual y del mes en curso en adelante**
-  (hasta el mes de vencimiento) se recalculan automáticamente; los meses ya
-  cobrados no se tocan.
-- Si se **destildan** "cobra expensa / agua / luz", esos conceptos se limpian
-  de los mismos registros (incluido el ajuste manual de expensa) para que el
-  total no siga sumando montos que las pantallas ya no muestran.
-- **Corrección de un dato mal cargado con un aumento pendiente:** si el mes en
-  curso ya tiene un aumento **PENDIENTE**, el monto de alquiler/expensa que se
-  carga al editar es el monto **anterior** al aumento: el aumento se recalcula
-  sobre esa nueva base con su **porcentaje congelado** y se actualizan el
-  contrato, la sección Aumentos y el cobro del mes. Ejemplo: alquiler cargado
-  por error en $100.000 con 10 % de aumento este mes (aumento $110.000); se
-  corrige el contrato a $200.000 y el aumento pasa a $220.000. El modal de
-  edición avisa el porcentaje pendiente y el monto que quedará.
-  Los aumentos ya **cobrados (CONSOLIDADO)** y los de **meses anteriores**
-  nunca se recalculan: quedan congelados como histórico.
-- Se pueden subir o reemplazar el archivo adjunto en cualquier momento.
+- Departamento, inquilino e importes iniciales se conservan. El backend
+  protege la fecha de inicio cuando existen cobros o aumentos confirmados.
+  Un vencimiento corregido debe seguir abarcando los períodos confirmados.
+- Cambiar alquiler, expensa o impuesto actualiza los importes automáticos de
+  los registros vigentes y abiertos desde el mes actual. Los ajustes
+  absolutos y sus notas se conservan, y el total usa el valor efectivo de
+  cada concepto.
+- Cada registro guarda qué conceptos se cobran. Al desactivar expensa,
+  agua o luz, el concepto deja de sumar al cobro de los registros afectados
+  y su importe cargado se conserva. Al reactivarlo, se puede reutilizar la
+  carga que ya existe para ese mes.
+- Si un aumento pendiente del mes actual sigue vigente y solo se corrige un
+  importe base, ese importe se toma antes del aumento y se aplica el factor de
+  la propuesta. Una edición exclusiva de base conserva los importes de los
+  meses atrasados.
+- La edición puede revisar el calendario, el tipo y el porcentaje del
+  último aumento pendiente. Usá **Revisar el pendiente con la configuración
+  guardada** si la configuración correcta ya está guardada. Si falta la
+  referencia anterior, el formulario solicita una fecha, un mes comprobado o
+  la confirmación de que se usaba el inicio del contrato.
+- Si la corrección quita o reemplaza un importe aplicado manualmente, se
+  pide confirmación. Un conflicto de procedencia, vigencia o dependencia
+  cancela la operación completa. Los registros pagados y aumentos
+  consolidados se conservan.
+- El archivo adjunto se puede subir o reemplazar desde su acción habitual.
 
 ### Cierre de contrato
 
@@ -325,39 +335,35 @@ tarjeta con:
   la diferencia en $ y el porcentaje), y expensa actual → nueva si cobra expensa.
 - Estados: "Sin aumentos" (SIN_AUMENTO o periodicidad 0), "ICL pendiente" / "ICL
   calculado", "Próximo aumento planificado" o alerta de últimos 3 meses.
-- Alerta especial si al contrato "ya en curso" le falta la fecha del último
-  aumento: hay que editar el contrato para que el cálculo sea correcto.
 - Si el próximo aumento cae en un mes **posterior al mes de vencimiento**, la
   tarjeta queda marcada en rojo con "Sin más aumentos" (nunca se aplicará).
 
 La proyección es **solo lectura**: un próximo aumento todavía no puede
 modificarse anticipadamente.
 
-### Ciclo de vida: PENDIENTE → CONSOLIDADO
+### Ciclo de vida de un aumento
 
-- Cuando llega la vigencia de un aumento (y el contrato sigue activo), el
-  sistema calcula la propuesta, **aplica el aumento** a los montos vigentes del
-  contrato y registra el evento en la tabla `historial_aumentos` (fuente de
-  verdad del historial) con estado **PENDIENTE**.
-- Mientras está PENDIENTE, los montos aplicados son corregibles (ver más abajo).
-- Cuando el usuario **cobra el mes**, el aumento PENDIENTE de ese
-  contrato/período pasa automáticamente a **CONSOLIDADO**: queda inmutable como
-  histórico, con fecha de consolidación.
-- Cada registro del historial es único por contrato y período (año/mes): no
-  pueden existir dos aumentos para el mismo período.
-- La **propuesta ya generada no cambia** si luego se edita la configuración del
-  contrato (ej. 10 % → 15 %): el nuevo valor se usa recién para el próximo
-  aumento que aún no se haya generado. La regla vale para MANUAL e ICL y está
-  protegida en backend.
-- Sí se recalcula el **monto** de un PENDIENTE del mes en curso cuando se
-  corrigen el alquiler o la expensa del contrato: el monto corregido pasa a ser
-  el anterior del aumento y la propuesta se recalcula con el porcentaje
-  congelado (ver Contratos → Edición).
-- Un aumento **no se aplica nunca** si su período de vigencia cae en un mes
-  posterior al mes de `fecha_fin`; si cae **en el mismo mes de vencimiento,
-  sí** puede aplicarse.
-- El aumento nunca deja montos por debajo del valor anterior (bloquea ICL
-  negativos).
+- Cuando el calendario indica que un aumento está debido, el Dashboard o
+  Servicios preparan el mes vigente, aplican la propuesta al contrato y al
+  registro mensual y guardan un evento **PENDIENTE**. Pagar su mes lo pasa a
+  **CONSOLIDADO** e inmutable.
+- El **período debido** sigue el calendario contractual. El **período
+  efectivo** identifica el mes que recibe el importe. Si un aumento debido
+  en enero se aplica en febrero y la periodicidad es de cuatro meses, el
+  próximo vencimiento sigue siendo mayo.
+- Si faltaron varios vencimientos, se prepara como máximo un aumento para el
+  mes abierto elegible y se retoma la secuencia contractual desde el primer
+  vencimiento posterior a la aplicación. El mes de vencimiento del contrato
+  está incluido.
+- Una corrección puede retirar el último pendiente verificable. Si cambia de
+  mes, se restauran las bases y se corrigen los importes automáticos de los
+  cobros que dependían del evento y siguen sin pagar. Si el aumento sigue
+  correspondiendo al mismo mes, cambiar el tipo o porcentaje puede reemplazar
+  la propuesta.
+- El evento retirado se conserva como **ANULADO** para auditoría. Las vistas
+  operativas y los cálculos usan los eventos vigentes. Un aumento válido
+  puede tener un importe aplicado equivalente al 0 %.
+- Un aumento nunca deja los montos por debajo del valor anterior.
 
 ### Modificación de un aumento PENDIENTE
 
@@ -381,6 +387,10 @@ próximos), con el botón **"Modificar aumento"**:
   montos). La interfaz deshabilita el botón y el backend rechaza la operación.
 - La modificación recalcula el registro mensual del período: al cobrar el mes,
   el aumento consolidado refleja el monto aplicado final.
+- También alcanza a los **meses posteriores sin cobrar que derivan del
+  aumento**. Los meses futuros se generan con la base vigente. Ejemplo: en noviembre se modifica el aumento de octubre (sin cobrar)
+  de $500.100 a $500.000; octubre y noviembre quedan en $500.000. Los meses ya
+  cobrados no cambian y los ajustes manuales se conservan.
 
 ### Pestaña Historial de aumentos
 
@@ -399,12 +409,10 @@ próximos), con el botón **"Modificar aumento"**:
 **Qué representa:** el ICL (Índice para Contratos de Locación) es el índice
 publicado por el BCRA que sirve para actualizar el valor de los alquileres.
 
-**Período a consultar:** la duración es igual a la periodicidad del contrato.
-El período **finaliza el último día del mes inmediatamente anterior** al mes en
-que entra en vigencia el nuevo valor, y comienza tantos meses antes como indique
-la periodicidad (desde la base del último aumento: la fecha del último aumento
-indicada, el último aumento aplicado por el sistema o la fecha de inicio del
-contrato).
+**Período a consultar**. El tramo tiene la duración de la periodicidad
+contractual y termina el último día del mes anterior al **período debido**.
+Una aplicación tardía usa ese mismo tramo y conserva los vencimientos
+siguientes del calendario.
 
 Ejemplo con periodicidad 4 meses:
 
@@ -459,8 +467,12 @@ del período.
 - Cuando el BCRA publica el valor faltante, el próximo cálculo ya lo toma y el
   estado pasa a "ICL calculado"; el aumento se aplica cuando el mes entra en
   vigencia (al abrir el Dashboard).
-- Si el aumento quedó pendiente y el valor llega más tarde, se aplica en ese
-  momento sin intervención manual.
+- Si el índice llega después de crear el registro abierto, la preparación
+  actualiza ese mismo registro. Si el mes ya está pagado, queda preservado.
+- Si una edición reemplaza un aumento por ICL y aún faltan datos, se guarda
+  la corrección y se bloquea el cobro afectado. La preparación mensual vuelve
+  a consultar el índice y actualiza los registros abiertos dependientes al
+  resolver el cálculo.
 
 ---
 
@@ -507,6 +519,7 @@ del período.
   mensaje correspondiente; los errores van en aviso rojo con el detalle del
   problema. El aviso desaparece solo unos segundos.
 - **Robustez:** migraciones automáticas al arrancar que agregan columnas nuevas
-  sin perder datos; validaciones en frontend y backend con mensajes claros.
+  y migran restricciones de forma transaccional, preservando los datos.
+  Las validaciones de frontend y backend informan los conflictos de edición.
 - **Impresión:** el dashboard debe poder imprimirse desde el navegador con
   formato limpio de hoja.
